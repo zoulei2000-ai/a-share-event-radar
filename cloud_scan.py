@@ -58,6 +58,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="site")
     ap.add_argument("--force", action="store_true", help="忽略交易时段限制")
+    ap.add_argument("--reanalyze", type=int, default=0, help="扫描后把最近 N 条规则判定的重大利多交给 Claude 重新分析")
     args = ap.parse_args()
 
     t = market.now()
@@ -67,6 +68,9 @@ def main() -> None:
         return
     res = scanner.run_scan("云端手动" if args.force else "云端定时")
     log.info("扫描结果：%s", res)
+    if args.reanalyze:
+        r = scanner.reanalyze(args.reanalyze)
+        log.info("Claude 重新分析：%s", json.dumps(r, ensure_ascii=False))
     export_site(Path(args.out))
     set_output("scanned", "true")
 

@@ -1,6 +1,7 @@
 """扫描主流程 + 定时调度（交易时段每 5 分钟一次）。"""
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -82,6 +83,70 @@ def _validate_llm_stocks(lst: list[dict]) -> list[dict]:
         if s:
             out.append(dict(x, code=s["code"], name=s["name"]))
     return out
+
+
+def _apply_llm(n: dict, a: dict) -> None:
+    """把 Claude 的分析结果合并到新闻上。"""
+    a["beneficiaries"] = _validate_llm_stocks(a.get("beneficiaries"))
+    n["analysis"] = a
+    n["analyzed_by"] = "claude"
+    n["importance"] = int(a["importance"]) * 20
+    n["label"] = a["sentiment"]
+    n["sentiment"] = {"利好": 0.8, "利空": -0.8}.get(a["sentiment"], 0.0)
+    n["event_type"] = a["event_type"]
+    n["is_major"] = int(n["importance"] >= 60)
+
+
+def _write_signals(news: list[dict], now_s: str) -> int:
+    """为重大利多新闻的受益股写入信号（记录信号时价格），返回条数。"""
+    rows = [(n, b) for n in news if n["is_major"] and n["label"] == "利好"
+            for b in (n.get("analysis") or {}).get("beneficiaries", [])]
+    q = market.quotes([universe.stocks[b["code"]]["secid"] for _, b in rows if b["code"] in universe.stocks])
+    for n, s in rows:
+        qq = q.get(s["code"], {})
+        conf = float(s.get("confidence") or 0.5)
+        lim = market.limit_pct(s["code"], s["name"])
+        act, note = rules.advice("利好", s.get("relation", "题材"), conf, n["importance"], qq.get("pct"), lim)
+        store.insert_signal({
+            "news_id": n["id"], "code": s["code"], "market": universe.stocks.get(s["code"], {}).get("market"),
+            "name": s["name"], "direction": "利好", "relation": s.get("relation"), "logic": s.get("logic"),
+            "confidence": conf, "score": round(n["importance"] * conf, 1), "action": act, "action_note": note,
+            "price_at_signal": qq.get("price"), "pct_at_signal": qq.get("pct"), "created_at": now_s,
+        })
+    return len(rows)
+
+
+def reanalyze(limit: int = 3) -> dict:
+    """把最近由规则引擎处理的重大利多交给 Claude 重新分析（用于验证 Claude 通道或补分析）。"""
+    universe.ensure()
+    rows = store.query("SELECT * FROM news WHERE label = '利好' AND is_major = 1 AND analyzed_by = 'rules' "
+                       "ORDER BY time DESC LIMIT ?", (limit,))
+    if not rows or not llm.available():
+        return {"sent": len(rows), "analyzed": 0, "backend": llm.backend(), "error": "无可分析新闻或 Claude 未配置"}
+    payload = []
+    for n in rows:
+        names = [f"{b['name']}({b['code']})" for b in (n.get("analysis") or {}).get("beneficiaries", [])]
+        payload.append({"id": n["id"], "time": n["time"], "title": n["title"], "content": n["content"],
+                        "hints": ("个股：" + "、".join(names)) if names else ""})
+    res = llm.analyze_batch(payload)
+    done = []
+    for n in rows:
+        a = res.get(n["id"])
+        if not a:
+            continue
+        _apply_llm(n, a)
+        store.execute("UPDATE news SET analysis=?, analyzed_by=?, importance=?, label=?, sentiment=?, "
+                      "event_type=?, is_major=? WHERE id=?",
+                      (json.dumps(n["analysis"], ensure_ascii=False), "claude", n["importance"], n["label"],
+                       n["sentiment"], n["event_type"], n["is_major"], n["id"]))
+        store.execute("DELETE FROM signals WHERE news_id=?", (n["id"],))
+        done.append(n)
+    _write_signals(done, market.now().strftime("%Y-%m-%d %H:%M:%S"))
+    return {"sent": len(rows), "analyzed": len(done), "backend": llm.backend(),
+            "error": llm.status()["last_error"],
+            "results": [{"title": n["title"], "importance": n["importance"], "label": n["label"],
+                         "beneficiaries": [(b["name"], b["relation"], b["logic"]) for b in n["analysis"]["beneficiaries"]],
+                         "advice": n["analysis"].get("advice")} for n in done]}
 
 
 # ---------------- 一次扫描 ----------------
@@ -175,17 +240,8 @@ def run_scan(trigger: str = "定时") -> dict | None:
                 if res:
                     result["mode"] = "claude-" + (llm.backend() or "")
                 for n in cands:
-                    a = res.get(n["id"])
-                    if not a:
-                        continue
-                    a["beneficiaries"] = _validate_llm_stocks(a.get("beneficiaries"))
-                    n["analysis"] = a
-                    n["analyzed_by"] = "claude"
-                    n["importance"] = int(a["importance"]) * 20
-                    n["label"] = a["sentiment"]
-                    n["sentiment"] = {"利好": 0.8, "利空": -0.8}.get(a["sentiment"], 0.0)
-                    n["event_type"] = a["event_type"]
-                    n["is_major"] = int(n["importance"] >= 60)
+                    if res.get(n["id"]):
+                        _apply_llm(n, res[n["id"]])
                 if llm.status()["last_error"]:
                     result["error"] = "Claude：" + llm.status()["last_error"]
 
@@ -194,30 +250,8 @@ def run_scan(trigger: str = "定时") -> dict | None:
             if n["analyzed_by"] == "rules":
                 n["analysis"] = _rule_analysis(n, n["_direct"], n["boards"])
 
-        # 信号：仅针对重大事件
-        sig_rows = []
-        for n in fresh:
-            if not n["is_major"]:
-                continue
-            a = n["analysis"]
-            if n["label"] != "利好":  # 只做利多
-                continue
-            for b in a.get("beneficiaries", []):
-                sig_rows.append((n, b, "利好"))
-        q = market.quotes([universe.stocks[s["code"]]["secid"] for _, s, _ in sig_rows if s["code"] in universe.stocks])
         now_s = market.now().strftime("%Y-%m-%d %H:%M:%S")
-        for n, s, direction in sig_rows:
-            qq = q.get(s["code"], {})
-            conf = float(s.get("confidence") or 0.5)
-            lim = market.limit_pct(s["code"], s["name"])
-            act, note = rules.advice(direction, s.get("relation", "题材"), conf, n["importance"], qq.get("pct"), lim)
-            store.insert_signal({
-                "news_id": n["id"], "code": s["code"], "market": universe.stocks.get(s["code"], {}).get("market"),
-                "name": s["name"], "direction": direction, "relation": s.get("relation"), "logic": s.get("logic"),
-                "confidence": conf, "score": round(n["importance"] * conf, 1), "action": act, "action_note": note,
-                "price_at_signal": qq.get("price"), "pct_at_signal": qq.get("pct"), "created_at": now_s,
-            })
-            result["signals"] += 1
+        result["signals"] += _write_signals(fresh, now_s)
 
         for n in fresh:
             n["scan_id"] = scan_id

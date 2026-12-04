@@ -14,6 +14,10 @@ on:
         description: "忽略交易时段，立即扫描"
         type: boolean
         default: true
+      reanalyze:
+        description: "扫描后让 Claude 重新分析最近几条重大利多（0=不分析，用于验证 Claude）"
+        type: string
+        default: "0"
 
 permissions:
   contents: write
@@ -57,7 +61,7 @@ jobs:
           # 二选一：订阅令牌优先（claude setup-token 生成），没有则用 API Key
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: python cloud_scan.py --out site ${{ github.event_name == 'workflow_dispatch' && inputs.force && '--force' || '' }}
+        run: python cloud_scan.py --out site ${{ github.event_name == 'workflow_dispatch' && inputs.force && '--force' || '' }} --reanalyze ${{ github.event_name == 'workflow_dispatch' && inputs.reanalyze || '0' }}
 
       - name: 发布到 gh-pages
         if: steps.scan.outputs.scanned == 'true'
