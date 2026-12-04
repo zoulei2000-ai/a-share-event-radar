@@ -71,6 +71,7 @@ jobs:
           publish_dir: ./site
           publish_branch: gh-pages
           force_orphan: true   # 只保留最新一份，避免仓库越来越大
+          cname: news.miniso.ai  # 自定义域名（每次发布都写入 CNAME 文件）
           user_name: github-actions[bot]
           user_email: 41898282+github-actions[bot]@users.noreply.github.com
           commit_message: "扫描结果"

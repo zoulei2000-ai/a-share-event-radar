@@ -11,6 +11,7 @@ GitHub Actions（交易时段每 5 分钟）
 浏览器打开网页：读取云端结果；实时价格由浏览器直接向东方财富拉取
 ```
 
+- 网址：https://news.miniso.ai （GitHub Pages 自定义域名；DNS 在 Cloudflare：`news` CNAME → `zoulei2000-ai.github.io`，代理关闭/仅 DNS）
 - 定时：`.github/workflows/scan.yml`，周一至周五北京时间 9:15–11:30、13:00–15:00 每 5 分钟。
 - 手动：仓库 Actions → 「云端扫描」→ Run workflow（默认忽略交易时段）。
 - Claude 分析（可选，二选一，仓库 Settings → Secrets and variables → Actions 里新建）：
