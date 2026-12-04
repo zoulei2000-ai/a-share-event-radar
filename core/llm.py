@@ -155,6 +155,19 @@ def _parse_json_text(text: str) -> dict | None:
         return None
 
 
+def _token_shape() -> str:
+    """只描述令牌格式（不泄露内容），帮助排查复制错误。"""
+    t = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+    problems = []
+    if not t.startswith("sk-ant-oat"):
+        problems.append("开头不是 sk-ant-oat")
+    if any(c.isspace() for c in t):
+        problems.append("含空格或换行")
+    if any(ord(c) > 127 for c in t):
+        problems.append("含非英文字符（如 • 圆点）")
+    return f"令牌长度 {len(t)}，" + ("、".join(problems) if problems else "格式看起来正常，可能已失效")
+
+
 def _analyze_cli(items: list[dict]) -> dict[str, dict]:
     """用 Claude Code 无头模式分析（订阅额度）。禁用所有工具，在空目录运行，结果按 JSON Schema 约束。"""
     global _last_error
@@ -185,7 +198,7 @@ def _analyze_cli(items: list[dict]) -> dict[str, dict]:
         status_code = out.get("api_error_status")
         msg = str(out.get("result") or "")[:200]
         if status_code == 401:
-            _last_error = f"订阅令牌无效或已过期，请重新运行 claude setup-token：{msg}"
+            _last_error = f"订阅令牌无效或已过期，请重新运行 claude setup-token：{msg}（{_token_shape()}）"
         elif status_code == 429:
             _last_error = f"订阅额度已用完（等待额度重置）：{msg}"
         else:
