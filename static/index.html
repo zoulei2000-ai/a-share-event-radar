@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>事件驱动雷达 · A股利多新闻监控</title>
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">◉</div>
+    <div>
+      <h1>事件驱动雷达</h1>
+      <div class="sub">A股突发利多新闻监控 · 交易时段每 <span id="interval">5</span> 分钟扫描<span id="cloudTag"></span></div>
+    </div>
+  </div>
+  <div class="indices" id="indices"></div>
+  <div class="status">
+    <span class="pill" id="phase">--</span>
+    <span class="clock" id="clock">--:--:--</span>
+  </div>
+</header>
+
+<section class="controlbar">
+  <div class="scaninfo">
+    <span class="dot" id="scanDot"></span>
+    <span id="scanText">等待首次扫描…</span>
+    <span class="sep">|</span>
+    <span>下次扫描 <b id="countdown">--</b></span>
+    <span class="sep">|</span>
+    <span>分析引擎 <b id="engine" class="engine">--</b></span>
+  </div>
+  <div class="controls">
+    <div class="seg" id="windowSeg">
+      <button data-h="24" class="on">24小时</button>
+      <button data-h="72">3天</button>
+      <button data-h="168">7天</button>
+    </div>
+    <label class="toggle local-only"><input type="checkbox" id="always"> 非交易时段也扫描</label>
+    <button class="primary local-only" id="scanBtn">立即扫描</button>
+  </div>
+</section>
+
+<section class="kpis" id="kpis"></section>
+
+<main class="grid">
+  <section class="panel major">
+    <div class="panel-head">
+      <h2>重大利多事件 · 受益分析</h2>
+      <div class="seg small" id="majorFilter">
+        <button data-f="all" class="on">全部</button>
+        <button data-f="direct">有直接受益股</button>
+        <button data-f="claude">Claude 分析</button>
+      </div>
+    </div>
+    <div id="majorList" class="cards"></div>
+  </section>
+
+  <aside class="side">
+    <section class="panel">
+      <div class="panel-head"><h2>受益股排行</h2><span class="hint">点击行查看逻辑</span></div>
+      <table class="rank">
+        <thead><tr><th>股票</th><th class="r">现价</th><th class="r">今日</th><th class="r">信号后</th><th>建议</th></tr></thead>
+        <tbody id="rankBody"></tbody>
+      </table>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>利多热点题材</h2></div>
+      <div id="boards" class="boards"></div>
+    </section>
+  </aside>
+
+  <section class="panel feed">
+    <div class="panel-head">
+      <h2>利多快讯流</h2>
+      <div class="feedtools">
+        <input id="search" placeholder="搜索标题 / 股票 / 题材">
+        <div class="seg small" id="feedFilter">
+          <button data-f="all" class="on">全部利多</button>
+          <button data-f="major">仅重大</button>
+        </div>
+      </div>
+    </div>
+    <div id="feed" class="feedlist"></div>
+  </section>
+</main>
+
+<footer>
+  数据来源：东方财富 7×24 快讯、新浪财经 7×24、东方财富行情。信号由规则引擎 / Claude 自动生成，仅供研究参考，不构成投资建议。股市有风险，投资需谨慎。
+</footer>
+
+<div id="toast" class="toast"></div>
+<script src="static/app.js"></script>
+</body>
+</html>

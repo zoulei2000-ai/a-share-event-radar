@@ -1,0 +1,64 @@
+name: 云端扫描
+
+on:
+  schedule:
+    # GitHub 定时用 UTC：北京时间 = UTC + 8。周一至周五：
+    - cron: "15-55/5 1 * * 1-5"   # 09:15–09:55
+    - cron: "*/5 2 * * 1-5"       # 10:00–10:55
+    - cron: "0-30/5 3 * * 1-5"    # 11:00–11:30
+    - cron: "*/5 5,6 * * 1-5"     # 13:00–14:55
+    - cron: "0 7 * * 1-5"         # 15:00
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "忽略交易时段，立即扫描"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取回上次的数据（gh-pages 分支）
+        run: |
+          mkdir -p site
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
+            git fetch --depth 1 origin gh-pages
+            git archive FETCH_HEAD | tar -x -C site
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: 扫描并生成网站
+        id: scan
+        env:
+          DATA_DIR: site/state
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python cloud_scan.py --out site ${{ github.event_name == 'workflow_dispatch' && inputs.force && '--force' || '' }}
+
+      - name: 发布到 gh-pages
+        if: steps.scan.outputs.scanned == 'true'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./site
+          publish_branch: gh-pages
+          force_orphan: true   # 只保留最新一份，避免仓库越来越大
+          user_name: github-actions[bot]
+          user_email: 41898282+github-actions[bot]@users.noreply.github.com
+          commit_message: "扫描结果"

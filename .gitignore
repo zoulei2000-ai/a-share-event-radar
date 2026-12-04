@@ -1,0 +1,6 @@
+data/
+site/
+__pycache__/
+*.pyc
+.claude/
+.DS_Store

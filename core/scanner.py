@@ -1,0 +1,264 @@
+"""扫描主流程 + 定时调度（交易时段每 5 分钟一次）。"""
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+
+from . import llm, market, rules, sources, store
+from .config import ALWAYS_SCAN, LLM_MAX_ITEMS, LLM_MIN_IMPORTANCE, MAJOR_THRESHOLD
+from .market import universe
+
+log = logging.getLogger(__name__)
+
+
+# ---------------- 去重 ----------------
+def _bigrams(s: str) -> set[str]:
+    s = re.sub(r"[\W_]+", "", s)
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def _is_dup(bg: set[str], pool: list[set[str]]) -> bool:
+    if len(bg) < 4:
+        return False
+    for other in pool:
+        if other and len(bg & other) / len(bg | other) > 0.55:
+            return True
+    return False
+
+
+# ---------------- 关联识别 ----------------
+def _split_secids(secids: list[str]) -> tuple[list[dict], list[str], bool]:
+    direct, boards = [], []
+    foreign = False
+    for sid in secids:
+        mkt, _, code = sid.partition(".")
+        if mkt in ("0", "1") and re.fullmatch(r"\d{6}", code):
+            s = universe.stocks.get(code)
+            if s:
+                direct.append(s)
+        elif mkt == "90" and code.startswith("BK"):
+            boards.append(code)
+        else:
+            foreign = True
+    return direct, boards, foreign and not direct and not boards
+
+
+def _rule_analysis(n: dict, direct: list[dict], boards: list[dict]) -> dict:
+    label = n["label"]
+    bene = []
+    if label == "利好":
+        for s in direct:
+            bene.append({"code": s["code"], "name": s["name"], "relation": "直接",
+                         "logic": f"新闻主体（{n['event_type']}：{'、'.join(n['keywords'][:3])}）", "confidence": 0.7})
+        if n["is_major"]:
+            for b in [x for x in boards if x["bk"].startswith("BK")][:2]:
+                for s in market.board_leaders(b["bk"], n=3):
+                    if len(bene) >= 8:
+                        break
+                    if any(x["code"] == s["code"] for x in bene):
+                        continue
+                    bene.append({"code": s["code"], "name": s["name"], "relation": "题材",
+                                 "logic": f"「{b['name']}」板块{s['tag']}股，受题材催化", "confidence": 0.4})
+    if label == "利好":
+        adv = "利好事件，关注竞价是否高开放量；高开过多则不追，等分时回踩" if n["is_major"] else "一般性利好，跟踪观察"
+    elif label == "利空":
+        adv = "利空事件，相关持仓注意风险，回避"
+    else:
+        adv = "中性资讯，暂无明确交易方向"
+    return {"summary": (n["content"] or n["title"])[:90], "beneficiaries": bene,
+            "advice": adv, "risk": "规则引擎基于关键词判断，可能误判消息性质或已被市场预期"}
+
+
+def _validate_llm_stocks(lst: list[dict]) -> list[dict]:
+    out = []
+    for x in lst or []:
+        s = universe.lookup(x.get("code", "")) or universe.lookup(x.get("name", ""))
+        # 代码与名称不符时以名称为准，均查不到则丢弃（防止模型幻觉）
+        if s and x.get("name") and s["name"] != x["name"]:
+            s2 = universe.lookup(x["name"])
+            s = s2 or s
+        if s:
+            out.append(dict(x, code=s["code"], name=s["name"]))
+    return out
+
+
+# ---------------- 一次扫描 ----------------
+_scan_lock = threading.Lock()
+state = {"scanning": False, "last": None, "always": ALWAYS_SCAN, "last_slot": None, "progress": ""}
+
+
+def run_scan(trigger: str = "定时") -> dict | None:
+    if not _scan_lock.acquire(blocking=False):
+        return None
+    state["scanning"] = True
+    t0 = market.now()
+    scan_id = store.execute("INSERT INTO scans (started_at, trigger) VALUES (?, ?)",
+                            (t0.strftime("%Y-%m-%d %H:%M:%S"), trigger))
+    result = {"id": scan_id, "fetched": 0, "new": 0, "major": 0, "signals": 0, "mode": "rules", "error": ""}
+    try:
+        state["progress"] = "加载股票池"
+        universe.ensure()
+        state["progress"] = "抓取快讯"
+        first_run = store.count_news() == 0
+        raw = sources.fetch_all(stop_ids=store.recent_ids(), first_run=first_run)
+        result["fetched"] = len(raw)
+
+        # 新增 + 去重（跨源相似标题）
+        known = store.existing_ids([r["id"] for r in raw])
+        pool = [_bigrams(t) for t in store.recent_titles()]
+        fresh = []
+        for r in sorted(raw, key=lambda x: (x["source"] != "东方财富", x["time"])):
+            if r["id"] in known or not r["title"]:
+                continue
+            bg = _bigrams(r["title"])
+            if _is_dup(bg, pool):
+                continue
+            pool.append(bg)
+            fresh.append(r)
+        result["new"] = len(fresh)
+
+        # 规则分析
+        state["progress"] = f"分析 {len(fresh)} 条新快讯"
+        for n in fresh:
+            direct, bks, foreign_only = _split_secids(n["secids"])
+            for s in universe.find_names_in_text(n["title"], n["content"]):
+                if all(s["code"] != d["code"] for d in direct):
+                    direct.append(s)
+            n["_direct"], n["_bks"], n["_foreign"] = direct, bks, foreign_only
+        # 新闻里出现但本地还不认识的板块：用行情接口取名字
+        unknown = {b for n in fresh for b in n["_bks"] if b not in universe.boards}
+        if unknown:
+            for bk, x in market.quotes([f"90.{b}" for b in unknown]).items():
+                universe.remember_board(bk, x["name"])
+        # 关联个股市值（用于计算 订单/收购金额 占市值比）
+        dq = market.quotes([s["secid"] for n in fresh for s in n["_direct"]])
+        for n in fresh:
+            direct, bks = n["_direct"], n["_bks"]
+            mcaps = [dq[s["code"]]["mcap"] for s in direct[:1] if (dq.get(s["code"]) or {}).get("mcap")]
+            mcap_yi = mcaps[0] / 1e8 if mcaps else None
+            n.update(rules.analyze(n["title"], n["content"], len(direct), len(bks), n["_foreign"], mcap_yi))
+            if not bks:
+                for t in n["themes"]:
+                    bk = universe.find_board(t)
+                    if bk and bk not in bks:
+                        bks.append(bk)
+            n["_direct"] = direct
+            n["boards"] = [{"bk": b, "name": universe.boards.get(b, b)} for b in bks if b in universe.boards]
+            # 板块列表暂不可用时，用识别出的题材名兜底展示
+            for t in n["themes"]:
+                if not any(t in b["name"] or b["name"] in t for b in n["boards"]):
+                    n["boards"].append({"bk": "T:" + t, "name": t})
+            n["is_major"] = int(n["importance"] >= MAJOR_THRESHOLD and
+                                (n["label"] != "中性" or n["importance"] >= MAJOR_THRESHOLD + 15))
+            n["analyzed_by"] = "rules"
+
+        # Claude 深度分析（只送重要度较高的若干条，控制成本）
+        if llm.available():
+            cands = sorted([n for n in fresh if n["importance"] >= LLM_MIN_IMPORTANCE and n["label"] != "利空"],
+                           key=lambda x: -x["importance"])[:LLM_MAX_ITEMS]
+            if cands:
+                state["progress"] = f"Claude 分析 {len(cands)} 条"
+                payload = [{"id": n["id"], "time": n["time"], "title": n["title"], "content": n["content"],
+                            "hints": "；".join(filter(None, [
+                                "个股：" + "、".join(f"{s['name']}({s['code']})" for s in n["_direct"]) if n["_direct"] else "",
+                                "板块：" + "、".join(b["name"] for b in n["boards"]) if n["boards"] else "",
+                            ]))} for n in cands]
+                res = llm.analyze_batch(payload)
+                if res:
+                    result["mode"] = "claude"
+                for n in cands:
+                    a = res.get(n["id"])
+                    if not a:
+                        continue
+                    a["beneficiaries"] = _validate_llm_stocks(a.get("beneficiaries"))
+                    n["analysis"] = a
+                    n["analyzed_by"] = "claude"
+                    n["importance"] = int(a["importance"]) * 20
+                    n["label"] = a["sentiment"]
+                    n["sentiment"] = {"利好": 0.8, "利空": -0.8}.get(a["sentiment"], 0.0)
+                    n["event_type"] = a["event_type"]
+                    n["is_major"] = int(n["importance"] >= 60)
+                if llm.status()["last_error"]:
+                    result["error"] = "Claude：" + llm.status()["last_error"]
+
+        state["progress"] = "生成信号"
+        for n in fresh:
+            if n["analyzed_by"] == "rules":
+                n["analysis"] = _rule_analysis(n, n["_direct"], n["boards"])
+
+        # 信号：仅针对重大事件
+        sig_rows = []
+        for n in fresh:
+            if not n["is_major"]:
+                continue
+            a = n["analysis"]
+            if n["label"] != "利好":  # 只做利多
+                continue
+            for b in a.get("beneficiaries", []):
+                sig_rows.append((n, b, "利好"))
+        q = market.quotes([universe.stocks[s["code"]]["secid"] for _, s, _ in sig_rows if s["code"] in universe.stocks])
+        now_s = market.now().strftime("%Y-%m-%d %H:%M:%S")
+        for n, s, direction in sig_rows:
+            qq = q.get(s["code"], {})
+            conf = float(s.get("confidence") or 0.5)
+            lim = market.limit_pct(s["code"], s["name"])
+            act, note = rules.advice(direction, s.get("relation", "题材"), conf, n["importance"], qq.get("pct"), lim)
+            store.insert_signal({
+                "news_id": n["id"], "code": s["code"], "market": universe.stocks.get(s["code"], {}).get("market"),
+                "name": s["name"], "direction": direction, "relation": s.get("relation"), "logic": s.get("logic"),
+                "confidence": conf, "score": round(n["importance"] * conf, 1), "action": act, "action_note": note,
+                "price_at_signal": qq.get("price"), "pct_at_signal": qq.get("pct"), "created_at": now_s,
+            })
+            result["signals"] += 1
+
+        for n in fresh:
+            n["scan_id"] = scan_id
+            n["created_at"] = now_s
+            store.insert_news(n)
+        result["major"] = sum(1 for n in fresh if n["is_major"] and n["label"] == "利好")
+        store.prune()
+    except Exception as e:  # 记录错误但不让调度线程退出
+        log.exception("扫描失败")
+        result["error"] = str(e)
+    finally:
+        t1 = market.now()
+        store.execute("UPDATE scans SET finished_at=?, fetched=?, new_count=?, major_count=?, signal_count=?, "
+                      "mode=?, error=? WHERE id=?",
+                      (t1.strftime("%Y-%m-%d %H:%M:%S"), result["fetched"], result["new"], result["major"],
+                       result["signals"], result["mode"], result["error"], scan_id))
+        result.update(started_at=t0.strftime("%H:%M:%S"), finished_at=t1.strftime("%Y-%m-%d %H:%M:%S"),
+                      seconds=round((t1 - t0).total_seconds(), 1), trigger=trigger)
+        state.update(scanning=False, last=result, progress="")
+        _scan_lock.release()
+        log.info("扫描完成 %s", result)
+    return result
+
+
+def trigger_async(trigger: str = "手动") -> bool:
+    if state["scanning"]:
+        return False
+    threading.Thread(target=run_scan, args=(trigger,), daemon=True).start()
+    return True
+
+
+# ---------------- 调度 ----------------
+def _loop():
+    universe.ensure()
+    run_scan("启动")
+    state["last_slot"] = market.slot_of(market.now())
+    while True:
+        time.sleep(10)
+        t = market.now()
+        slot = market.slot_of(t)
+        if slot == state["last_slot"]:
+            continue
+        active = state["always"] or (market.in_session(t) and market.is_trading_day(t))
+        if active:
+            state["last_slot"] = slot
+            run_scan("定时")
+
+
+def start_scheduler():
+    threading.Thread(target=_loop, daemon=True, name="scheduler").start()
