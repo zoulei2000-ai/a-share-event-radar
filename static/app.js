@@ -1,0 +1,382 @@
+/* 事件驱动雷达 · 前端
+ * 两种模式：
+ *  - 本地模式：读取 Flask 接口 api/status、api/dashboard，可手动扫描
+ *  - 静态模式（GitHub Pages，window.STATIC_MODE）：读取云端导出的 data/*.json，
+ *    行情由浏览器直接向东方财富拉取（JSONP），保证价格实时
+ */
+const STATIC = !!window.STATIC_MODE;
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const cls = (v) => (v == null ? "flat" : v > 0 ? "up" : v < 0 ? "down" : "flat");
+const pct = (v, sign = true) => (v == null ? "--" : (sign && v > 0 ? "+" : "") + Number(v).toFixed(2) + "%");
+const px = (v) => (v == null ? "--" : Number(v).toFixed(2));
+const bjNow = () => new Date(Date.now() + 8 * 3600e3); // 用 UTC 方法读取即为北京时间
+
+if (STATIC) document.body.classList.add("static");
+
+function stockUrl(code, market) {
+  const pre = /^(92|8|4)/.test(code) ? "bj" : market === 1 ? "sh" : "sz";
+  return `https://quote.eastmoney.com/${pre}${code}.html`;
+}
+
+const state = { hours: 24, majorFilter: "all", feedFilter: "all", search: "", data: null, lastScanId: null,
+  status: null, openRows: new Set(), seen: new Set(), firstLoad: true, wasScanning: false, live: {} };
+
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+async function getJSON(path, opts) {
+  const r = await fetch(path, Object.assign({ cache: "no-store" }, opts));
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+const statusUrl = () => (STATIC ? `data/status.json?t=${Date.now()}` : "api/status");
+const dashUrl = (h) => (STATIC ? `data/dashboard_${h}.json?t=${Date.now()}` : `api/dashboard?hours=${h}`);
+
+/* ---------------- 交易时段（浏览器端计算，静态模式用） ---------------- */
+function phaseOf(d) {
+  const wd = d.getUTCDay(), m = d.getUTCHours() * 60 + d.getUTCMinutes();
+  if (wd === 0 || wd === 6) return "休市";
+  if (m < 555) return "盘前";
+  if (m < 570) return "集合竞价";
+  if (m <= 690) return "交易中";
+  if (m < 780) return "午间休市";
+  if (m <= 900) return "交易中";
+  return "已收盘";
+}
+function nextCloudScan(d) {
+  // 交易日 9:15–11:30、13:00–15:00 每 5 分钟（不含节假日判断）
+  const t = new Date(d.getTime());
+  t.setUTCSeconds(0, 0);
+  t.setUTCMinutes(t.getUTCMinutes() + (5 - (t.getUTCMinutes() % 5)));
+  for (let i = 0; i < 4000; i++) {
+    const wd = t.getUTCDay(), m = t.getUTCHours() * 60 + t.getUTCMinutes();
+    if (wd > 0 && wd < 6 && ((m >= 555 && m <= 690) || (m >= 780 && m <= 900))) return t;
+    t.setUTCMinutes(t.getUTCMinutes() + 5);
+  }
+  return null;
+}
+const fmtBj = (t) => t.toISOString().replace("T", " ").slice(0, 19);
+
+/* ---------------- 浏览器直连行情（JSONP） ---------------- */
+let jsonpSeq = 0;
+function jsonp(url, timeout = 8000) {
+  return new Promise((resolve, reject) => {
+    const cb = `__q${Date.now()}_${jsonpSeq++}`;
+    const s = document.createElement("script");
+    const timer = setTimeout(() => { cleanup(); reject(new Error("timeout")); }, timeout);
+    function cleanup() { clearTimeout(timer); delete window[cb]; s.remove(); }
+    window[cb] = (data) => { cleanup(); resolve(data); };
+    s.onerror = () => { cleanup(); reject(new Error("load")); };
+    s.src = url + (url.includes("?") ? "&" : "?") + "cb=" + cb;
+    document.head.appendChild(s);
+  });
+}
+async function fetchLive(secids) {
+  const out = {};
+  const ids = [...new Set(secids.filter(Boolean))];
+  for (let i = 0; i < ids.length; i += 80) {
+    try {
+      const d = await jsonp("https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&fields=f2,f3,f12,f13,f14&secids=" +
+        ids.slice(i, i + 80).join(","));
+      for (const x of (d.data && d.data.diff) || []) {
+        if (typeof x.f2 === "number") out[x.f13 + "." + x.f12] = { price: x.f2, pct: x.f3 };
+      }
+    } catch (e) { /* 拉取失败就沿用云端快照 */ }
+  }
+  return out;
+}
+
+// 与 core/rules.py advice() 一致的利多建议逻辑
+function advice(rel, conf, imp, p, limit) {
+  p = p ?? 0;
+  if (p >= limit - 0.3) return ["勿追", "已涨停，不追高；关注封板强度与次日溢价，开板放量需警惕"];
+  if (p >= limit * 0.6) return ["勿追", `已大涨 ${p.toFixed(1)}%，消息可能已被定价，等待回踩再评估`];
+  const score = imp * conf;
+  if (rel === "直接" && score >= 45) return ["重点关注", "公司直接受益且事件强度高，可在分时回踩、量能配合时轻仓试错，跌破信号价 5% 止损"];
+  if (score >= 30) return ["关注", "受益逻辑成立，观察板块联动与成交量放大后再确认"];
+  return ["跟踪", "关联度或事件强度一般，列入观察池跟踪"];
+}
+
+async function refreshLive() {
+  const d = state.data, s = state.status;
+  if (!STATIC || !d) return;
+  const ids = [...d.ranking.map((r) => r.secid), ...(s ? s.indices.map((i) => i.secid) : [])];
+  d.news.forEach((n) => n.signals.forEach((x) => ids.push(x.secid)));
+  const live = await fetchLive(ids);
+  if (!Object.keys(live).length) return;
+  for (const r of d.ranking) {
+    const lv = live[r.secid];
+    if (!lv) continue;
+    r.live = lv;
+    r.since_pct = r.first_price ? (lv.price / r.first_price - 1) * 100 : null;
+    [r.action, r.note] = advice(r.rel, r.conf, r.avg_imp, lv.pct, r.limit);
+  }
+  d.news.forEach((n) => n.signals.forEach((x) => { if (live[x.secid]) x.live = live[x.secid]; }));
+  if (s) s.indices.forEach((i) => { if (live[i.secid]) Object.assign(i, live[i.secid]); });
+  const perf = d.ranking.map((r) => r.since_pct).filter((v) => v != null);
+  if (perf.length) {
+    d.kpi.avg_since = perf.reduce((a, b) => a + b, 0) / perf.length;
+    d.kpi.win_rate = Math.round((perf.filter((v) => v > 0).length / perf.length) * 100);
+  }
+  renderAll();
+  if (s) renderIndices(s.indices);
+}
+
+/* ---------------- 状态 ---------------- */
+function renderIndices(list) {
+  $("#indices").innerHTML = list.map((i) => `
+    <div class="idx"><span class="n">${esc(i.name)}</span>
+      <span class="v ${cls(i.pct)}">${px(i.price)}</span>
+      <span class="p ${cls(i.pct)}">${pct(i.pct)}</span></div>`).join("");
+}
+
+async function refreshStatus() {
+  let s;
+  try { s = await getJSON(statusUrl()); } catch { return; }
+  const prevIdx = state.status && state.status.indices;
+  state.status = s;
+  if (STATIC && prevIdx) s.indices = prevIdx; // 保留浏览器拉到的实时指数
+  $("#interval").textContent = s.interval_min;
+  const phase = STATIC ? phaseOf(bjNow()) : s.phase;
+  const ph = $("#phase");
+  ph.textContent = phase;
+  ph.className = "pill" + (phase === "交易中" ? " live" : phase === "集合竞价" ? " auction" : "");
+  renderIndices(s.indices);
+  $("#always").checked = s.always;
+  $("#cloudTag").innerHTML = STATIC ? '<span class="cloudtag">云端 · GitHub Actions</span>' : "";
+
+  const eng = $("#engine");
+  if (s.llm.enabled) { eng.textContent = "Claude · " + s.llm.model; eng.className = "engine ai"; }
+  else { eng.textContent = "规则引擎（未配置 Claude）"; eng.className = "engine"; }
+  eng.title = s.llm.last_error || "";
+
+  const dot = $("#scanDot"), txt = $("#scanText");
+  $("#scanBtn").disabled = s.scanning;
+  if (s.scanning) {
+    dot.className = "dot busy";
+    txt.textContent = "扫描中… " + (s.progress || "");
+  } else if (s.last_scan) {
+    const l = s.last_scan;
+    dot.className = "dot " + (l.error ? "err" : "ok");
+    let when = l.started_at;
+    if (STATIC && l.finished_at) {
+      const ago = Math.round((bjNow() - new Date(l.finished_at.replace(" ", "T") + "Z")) / 60000);
+      when = `${l.finished_at.slice(5, 16)}（${ago < 1 ? "刚刚" : ago < 120 ? ago + " 分钟前" : Math.round(ago / 60) + " 小时前"}）`;
+      if (phase === "交易中" && ago > 30) when += ' <span class="stale">云端定时可能延迟</span>';
+    }
+    txt.innerHTML = `${STATIC ? "云端" : "上次"}扫描 <b>${when}</b> · 新增 <b>${l.new}</b> 条 · 重大利多 <b>${l.major}</b> · 信号 <b>${l.signals}</b>` +
+      (l.error ? ` <span class="up" title="${esc(l.error)}">⚠ ${esc(l.error.slice(0, 40))}</span>` : "");
+    if (state.lastScanId !== l.id) {
+      const first = state.lastScanId === null;
+      state.lastScanId = l.id;
+      if (!first && l.major > 0) toast(`发现 ${l.major} 条重大利多，${l.signals} 个个股信号`);
+      if (!first || state.wasScanning) refreshDashboard();
+    }
+  }
+  state.wasScanning = s.scanning;
+  updateCountdown();
+}
+
+function updateCountdown() {
+  const s = state.status;
+  if (!s) return;
+  const now = bjNow();
+  $("#clock").textContent = now.toISOString().slice(11, 19);
+  const next = STATIC ? nextCloudScan(now) : s.next_scan ? new Date(s.next_scan.replace(" ", "T") + "Z") : null;
+  if (!next) { $("#countdown").textContent = "--"; return; }
+  const diff = Math.max(0, (next - now) / 1000);
+  const ns = fmtBj(next), sameDay = ns.slice(0, 10) === fmtBj(now).slice(0, 10);
+  if (diff > 3600 || !sameDay) {
+    $("#countdown").textContent = (sameDay ? "" : ns.slice(5, 10) + " ") + ns.slice(11, 16);
+  } else {
+    const m = Math.floor(diff / 60), sec = Math.floor(diff % 60);
+    $("#countdown").textContent = `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+  }
+}
+setInterval(updateCountdown, 1000);
+
+/* ---------------- 仪表盘 ---------------- */
+async function refreshDashboard() {
+  let d;
+  try { d = await getJSON(dashUrl(state.hours)); } catch { return; }
+  state.data = d;
+  renderAll();
+  d.news.forEach((n) => state.seen.add(n.id));
+  state.firstLoad = false;
+  refreshLive();
+}
+
+function renderAll() {
+  const d = state.data;
+  if (!d) return;
+  renderKpis(d.kpi);
+  renderMajor();
+  renderRank(d.ranking);
+  renderBoards(d.boards);
+  renderFeed();
+}
+
+function renderKpis(k) {
+  const items = [
+    ["利多快讯", k.news, "条", ""],
+    ["重大利多", k.major, "条", "up"],
+    ["个股信号", k.signals, "个", "up"],
+    ["受益个股", k.stocks, "只", ""],
+    ["信号后平均涨幅", pct(k.avg_since), "现价 vs 首次信号价", cls(k.avg_since)],
+    ["信号胜率", k.win_rate == null ? "--" : k.win_rate + "%", "信号后上涨占比", ""],
+    ["扫描次数", k.scans, STATIC ? "云端" : "", ""],
+  ];
+  $("#kpis").innerHTML = items.map(([n, v, d, c]) => `
+    <div class="kpi"><div class="k">${n}</div><div class="v ${c}">${v ?? "--"}</div><div class="d">${d}</div></div>`).join("");
+}
+
+function stockChip(s) {
+  const lv = s.live || {};
+  const since = s.price_at_signal && lv.price ? (lv.price / s.price_at_signal - 1) * 100 : null;
+  return `<a class="stock" href="${stockUrl(s.code, s.market)}" target="_blank" title="${esc(s.action_note || "")}">
+    <div class="top"><span class="nm">${esc(s.name)}</span><span class="cd">${esc(s.code)}</span>
+      <span class="px ${cls(lv.pct)}">${px(lv.price)} ${pct(lv.pct)}</span></div>
+    <div class="row2"><span class="act ${esc(s.action)}">${esc(s.action)}</span>
+      <span class="tag">${esc(s.relation || "")}</span>
+      ${since != null ? `<span class="${cls(since)}">信号后 ${pct(since)}</span>` : ""}</div>
+    ${s.logic ? `<div class="lg">${esc(s.logic)}</div>` : ""}
+  </a>`;
+}
+
+function renderMajor() {
+  const d = state.data;
+  let list = d.news.filter((n) => n.is_major);
+  if (state.majorFilter === "direct") list = list.filter((n) => n.signals.some((s) => s.relation === "直接"));
+  if (state.majorFilter === "claude") list = list.filter((n) => n.analyzed_by === "claude");
+  if (!list.length) {
+    $("#majorList").innerHTML = `<div class="empty">当前时间窗口内暂无重大利多事件<br>交易时段每 5 分钟自动扫描</div>`;
+    return;
+  }
+  $("#majorList").innerHTML = list.map((n) => {
+    const a = n.analysis || {};
+    const fresh = !state.firstLoad && !state.seen.has(n.id) ? " fresh" : "";
+    const ai = n.analyzed_by === "claude";
+    const kws = (n.keywords || []).slice(0, 4).map((k) => `<span class="tag">${esc(k)}</span>`).join("");
+    return `<article class="card pos${fresh}">
+      <div class="meta">
+        <span class="num">${esc(n.time.slice(5, 16))}</span>
+        <span class="tag pos">利多</span>
+        <span class="tag">${esc(n.event_type)}</span>
+        <span class="imp" title="重要度 ${n.importance}/100"><span class="bar"><i style="width:${n.importance}%"></i></span><span class="num">${Math.round(n.importance)}</span></span>
+        ${ai ? `<span class="tag ai">Claude 分析</span>` : `<span class="tag">规则引擎</span>`}
+        ${kws}
+        <span style="margin-left:auto">${esc(n.source)}</span>
+      </div>
+      <div class="title"><a href="${esc(n.url)}" target="_blank">${esc(n.title)}</a></div>
+      <div class="summary">${esc(a.summary || n.content.slice(0, 120))}</div>
+      ${n.signals.length ? `<div class="stocks">${n.signals.map(stockChip).join("")}</div>` : ""}
+      ${a.advice ? `<div class="advice"><b>建议</b>${esc(a.advice)}</div>` : ""}
+      ${a.risk ? `<div class="risk"><b>风险</b>${esc(a.risk)}</div>` : ""}
+    </article>`;
+  }).join("");
+}
+
+function renderRank(rows) {
+  if (!rows.length) {
+    $("#rankBody").innerHTML = `<tr><td colspan="5" class="empty">暂无利多信号</td></tr>`;
+    return;
+  }
+  $("#rankBody").innerHTML = rows.slice(0, 30).map((r) => {
+    const open = state.openRows.has(r.code);
+    return `<tr class="row" data-code="${esc(r.code)}">
+      <td><span class="nm">${esc(r.name)}</span>${r.count > 1 ? `<span class="cnt">×${r.count}</span>` : ""}<span class="cd">${esc(r.code)} · ${esc(r.relations.join("/"))}</span></td>
+      <td class="r num">${px(r.live.price)}</td>
+      <td class="r num ${cls(r.live.pct)}">${pct(r.live.pct)}</td>
+      <td class="r num ${cls(r.since_pct)}">${pct(r.since_pct)}</td>
+      <td><span class="act ${esc(r.action)}" title="${esc(r.note)}">${esc(r.action)}</span></td>
+    </tr>
+    ${open ? `<tr class="detail"><td colspan="5">
+      <div><b>建议：</b>${esc(r.note)}</div>
+      <div style="margin-top:4px"><b>逻辑：</b>${r.logics.map(esc).join("；")}</div>
+      <ul>${r.news.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>
+      <a class="up" href="${stockUrl(r.code, r.market)}" target="_blank">查看行情 →</a>
+    </td></tr>` : ""}`;
+  }).join("");
+}
+
+function renderBoards(bs) {
+  $("#boards").innerHTML = bs.length ? bs.map((b) => `
+    <span class="board ${b.major ? "hot" : ""}" title="相关利多快讯 ${b.count} 条，重大 ${b.major} 条">
+      ${esc(b.name)} ${b.pct != null ? `<span class="${cls(b.pct)} num">${pct(b.pct)}</span>` : ""}<span class="c">${b.count}</span></span>`).join("")
+    : `<div class="empty">暂无</div>`;
+}
+
+function renderFeed() {
+  const d = state.data;
+  const q = state.search.trim();
+  let list = d.news;
+  if (state.feedFilter === "major") list = list.filter((n) => n.is_major);
+  if (q) list = list.filter((n) => (n.title + n.content + (n.boards || []).map((b) => b.name).join("") +
+    n.signals.map((s) => s.name + s.code).join("")).includes(q));
+  $("#feed").innerHTML = list.length ? list.map((n) => {
+    const tags = [
+      ...n.signals.slice(0, 3).map((s) => `<span class="tag pos">${esc(s.name)}</span>`),
+      ...(n.boards || []).slice(0, 2).map((b) => `<span class="tag">${esc(b.name)}</span>`),
+      n.event_type !== "资讯" ? `<span class="tag">${esc(n.event_type)}</span>` : "",
+    ].join("");
+    return `<div class="fi ${n.is_major ? "major" : ""}" data-id="${esc(n.id)}">
+      <span class="tm">${esc(n.time.slice(11, 16))}</span>
+      <span class="ld pos"></span>
+      <span class="sc ${n.importance >= d.major_threshold ? "hi" : ""}" title="重要度">${Math.round(n.importance)}</span>
+      <div class="tt"><div class="h">${esc(n.title)}</div>
+        <div class="x">${esc(n.content)} ${n.url ? `<a class="up" href="${esc(n.url)}" target="_blank">原文 →</a>` : ""}</div></div>
+      <div class="tags">${tags}</div>
+    </div>`;
+  }).join("") : `<div class="empty">没有匹配的利多快讯</div>`;
+}
+
+/* ---------------- 交互 ---------------- */
+function bindSeg(sel, key, after) {
+  $(sel).addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    $(sel).querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    state[key] = b.dataset.h ? Number(b.dataset.h) : b.dataset.f;
+    after();
+  });
+}
+bindSeg("#windowSeg", "hours", refreshDashboard);
+bindSeg("#majorFilter", "majorFilter", () => state.data && renderMajor());
+bindSeg("#feedFilter", "feedFilter", () => state.data && renderFeed());
+$("#search").addEventListener("input", (e) => { state.search = e.target.value; state.data && renderFeed(); });
+$("#feed").addEventListener("click", (e) => {
+  if (e.target.closest("a")) return;
+  const fi = e.target.closest(".fi");
+  if (fi) fi.classList.toggle("open");
+});
+$("#rankBody").addEventListener("click", (e) => {
+  if (e.target.closest("a")) return;
+  const tr = e.target.closest("tr.row");
+  if (!tr) return;
+  const c = tr.dataset.code;
+  state.openRows.has(c) ? state.openRows.delete(c) : state.openRows.add(c);
+  renderRank(state.data.ranking);
+});
+$("#scanBtn").addEventListener("click", async () => {
+  const r = await getJSON("api/scan", { method: "POST" });
+  toast(r.msg);
+  refreshStatus();
+});
+$("#always").addEventListener("change", async (e) => {
+  await getJSON("api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ always: e.target.checked }) });
+  toast(e.target.checked ? "已开启：非交易时段也每 5 分钟扫描" : "已关闭：仅交易时段自动扫描");
+  refreshStatus();
+});
+
+refreshStatus();
+refreshDashboard();
+setInterval(refreshStatus, STATIC ? 60000 : 3000);
+setInterval(refreshDashboard, STATIC ? 120000 : 30000);
+if (STATIC) setInterval(() => { if (phaseOf(bjNow()) === "交易中") refreshLive(); }, 30000);
