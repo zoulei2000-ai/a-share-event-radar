@@ -1,12 +1,16 @@
 """Claude 深度分析：判断新闻对 A 股个股的影响，给出受益股、逻辑和建议。
-需要 ANTHROPIC_API_KEY（或 `ant auth login`）。不可用时系统自动退回规则引擎。"""
+两种通道：Claude Code 命令行（Pro/Max 订阅额度，CLAUDE_CODE_OAUTH_TOKEN）或 Anthropic API（ANTHROPIC_API_KEY）。
+都不可用时系统自动退回规则引擎。"""
 from __future__ import annotations
 
 import json
 import logging
 import os
+import shutil
+import subprocess
+import tempfile
 
-from .config import LLM_EFFORT, LLM_ENABLED, LLM_MODEL
+from .config import LLM_CLI_MODEL, LLM_CLI_TIMEOUT, LLM_EFFORT, LLM_ENABLED, LLM_MODEL
 
 log = logging.getLogger(__name__)
 
@@ -72,18 +76,30 @@ SCHEMA = {
 }
 
 
-def _has_credentials() -> bool:
-    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-        return True
-    return os.path.isdir(os.path.expanduser("~/.config/anthropic"))
+def backend() -> str | None:
+    """选择分析通道：
+    - "cli"：设置了 CLAUDE_CODE_OAUTH_TOKEN（`claude setup-token` 生成）→ 用 Claude Code 命令行，消耗 Pro/Max 订阅额度
+    - "api"：设置了 ANTHROPIC_API_KEY 等 → 用 Anthropic API，按量付费
+    - None：都没有 → 只用规则引擎
+    """
+    if not LLM_ENABLED:
+        return None
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") and shutil.which("claude"):
+        return "cli"
+    if anthropic is not None and (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+                                  or os.path.isdir(os.path.expanduser("~/.config/anthropic"))):
+        return "api"
+    return None
 
 
 def available() -> bool:
-    return bool(LLM_ENABLED and anthropic is not None and _has_credentials())
+    return backend() is not None
 
 
 def status() -> dict:
-    return {"enabled": available(), "model": LLM_MODEL if available() else None, "last_error": _last_error}
+    b = backend()
+    model = {"cli": f"{LLM_CLI_MODEL}（Pro 订阅）", "api": LLM_MODEL}.get(b)
+    return {"enabled": b is not None, "backend": b, "model": model, "last_error": _last_error}
 
 
 def _get_client():
@@ -93,16 +109,105 @@ def _get_client():
     return _client
 
 
-def analyze_batch(items: list[dict]) -> dict[str, dict]:
-    """items: [{id, time, title, content, hints}] -> {news_id: analysis}"""
-    global _last_error
-    if not items or not available():
-        return {}
+def _build_prompt(items: list[dict]) -> str:
     lines = []
     for it in items:
         lines.append(f"[news_id={it['id']}] {it['time']}\n标题：{it['title']}\n正文：{it['content'][:500]}\n"
                      f"系统识别关联：{it.get('hints') or '无'}")
-    user = "请分析以下快讯：\n\n" + "\n\n---\n\n".join(lines)
+    return "请分析以下快讯：\n\n" + "\n\n---\n\n".join(lines)
+
+
+def _index(data: dict) -> dict[str, dict]:
+    out = {}
+    for x in (data or {}).get("items", []):
+        if isinstance(x, dict) and x.get("news_id") and all(k in x for k in ("importance", "sentiment", "beneficiaries")):
+            x.setdefault("event_type", "")
+            x.setdefault("summary", "")
+            x.setdefault("advice", "")
+            x.setdefault("risk", "")
+            out[x["news_id"]] = x
+    return out
+
+
+def analyze_batch(items: list[dict]) -> dict[str, dict]:
+    """items: [{id, time, title, content, hints}] -> {news_id: analysis}"""
+    if not items:
+        return {}
+    b = backend()
+    if b == "cli":
+        return _analyze_cli(items)
+    if b == "api":
+        return _analyze_api(items)
+    return {}
+
+
+def _parse_json_text(text: str) -> dict | None:
+    text = (text or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        text = text[text.find("{"):]
+    i, j = text.find("{"), text.rfind("}")
+    if i < 0 or j < i:
+        return None
+    try:
+        return json.loads(text[i:j + 1])
+    except ValueError:
+        return None
+
+
+def _analyze_cli(items: list[dict]) -> dict[str, dict]:
+    """用 Claude Code 无头模式分析（订阅额度）。禁用所有工具，在空目录运行，结果按 JSON Schema 约束。"""
+    global _last_error
+    env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)  # 确保走订阅令牌，而不是 API Key
+    cmd = ["claude", "-p", "--output-format", "json", "--model", LLM_CLI_MODEL, "--tools", "",
+           "--no-session-persistence", "--system-prompt", SYSTEM,
+           "--json-schema", json.dumps(SCHEMA, ensure_ascii=False)]
+    try:
+        with tempfile.TemporaryDirectory() as cwd:
+            proc = subprocess.run(cmd, input=_build_prompt(items), capture_output=True, text=True,
+                                  cwd=cwd, env=env, timeout=LLM_CLI_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _last_error = "Claude Code 超时"
+        log.error(_last_error)
+        return {}
+    except OSError as e:
+        _last_error = f"无法运行 Claude Code：{e}"
+        log.error(_last_error)
+        return {}
+    try:
+        out = json.loads(proc.stdout or "{}")
+    except ValueError:
+        _last_error = f"Claude Code 输出无法解析：{(proc.stderr or proc.stdout)[:200]}"
+        log.error(_last_error)
+        return {}
+    if out.get("is_error"):
+        status_code = out.get("api_error_status")
+        msg = str(out.get("result") or "")[:200]
+        if status_code == 401:
+            _last_error = f"订阅令牌无效或已过期，请重新运行 claude setup-token：{msg}"
+        elif status_code == 429:
+            _last_error = f"订阅额度已用完（等待额度重置）：{msg}"
+        else:
+            _last_error = f"Claude Code 出错 {status_code or ''}：{msg}"
+        log.error(_last_error)
+        return {}
+    data = out.get("structured_output")
+    if not isinstance(data, dict):
+        data = _parse_json_text(str(out.get("result") or ""))
+    res = _index(data)
+    if not res:
+        _last_error = "Claude Code 未返回有效结果"
+        log.error("%s：%s", _last_error, str(out)[:300])
+        return {}
+    _last_error = ""
+    log.info("Claude Code 分析 %d 条，用时 %.1fs", len(res), (out.get("duration_ms") or 0) / 1000)
+    return res
+
+
+def _analyze_api(items: list[dict]) -> dict[str, dict]:
+    global _last_error
+    user = _build_prompt(items)
     try:
         client = _get_client()
     except Exception as e:  # 如代理依赖缺失等
@@ -152,4 +257,4 @@ def analyze_batch(items: list[dict]) -> dict[str, dict]:
         _last_error = "返回 JSON 解析失败"
         return {}
     _last_error = ""
-    return {x["news_id"]: x for x in data.get("items", [])}
+    return _index(data)

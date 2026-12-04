@@ -7,7 +7,7 @@ import threading
 import time
 
 from . import llm, market, rules, sources, store
-from .config import ALWAYS_SCAN, LLM_MAX_ITEMS, LLM_MIN_IMPORTANCE, MAJOR_THRESHOLD
+from .config import ALWAYS_SCAN, LLM_CLI_MAX_ITEMS, LLM_MAX_ITEMS, LLM_MIN_IMPORTANCE, MAJOR_THRESHOLD
 from .market import universe
 
 log = logging.getLogger(__name__)
@@ -156,8 +156,14 @@ def run_scan(trigger: str = "定时") -> dict | None:
 
         # Claude 深度分析（只送重要度较高的若干条，控制成本）
         if llm.available():
-            cands = sorted([n for n in fresh if n["importance"] >= LLM_MIN_IMPORTANCE and n["label"] != "利空"],
-                           key=lambda x: -x["importance"])[:LLM_MAX_ITEMS]
+            if llm.backend() == "cli":
+                # 订阅额度有限：只分析规则判定为「重大利多」的新闻
+                pool_ = [n for n in fresh if n["is_major"] and n["label"] == "利好"]
+                limit = LLM_CLI_MAX_ITEMS
+            else:
+                pool_ = [n for n in fresh if n["importance"] >= LLM_MIN_IMPORTANCE and n["label"] != "利空"]
+                limit = LLM_MAX_ITEMS
+            cands = sorted(pool_, key=lambda x: -x["importance"])[:limit]
             if cands:
                 state["progress"] = f"Claude 分析 {len(cands)} 条"
                 payload = [{"id": n["id"], "time": n["time"], "title": n["title"], "content": n["content"],
@@ -167,7 +173,7 @@ def run_scan(trigger: str = "定时") -> dict | None:
                             ]))} for n in cands]
                 res = llm.analyze_batch(payload)
                 if res:
-                    result["mode"] = "claude"
+                    result["mode"] = "claude-" + (llm.backend() or "")
                 for n in cands:
                     a = res.get(n["id"])
                     if not a:

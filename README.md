@@ -13,7 +13,10 @@ GitHub Actions（交易时段每 5 分钟）
 
 - 定时：`.github/workflows/scan.yml`，周一至周五北京时间 9:15–11:30、13:00–15:00 每 5 分钟。
 - 手动：仓库 Actions → 「云端扫描」→ Run workflow（默认忽略交易时段）。
-- Claude 分析（可选）：仓库 Settings → Secrets and variables → Actions → 新建 `ANTHROPIC_API_KEY`。
+- Claude 分析（可选，二选一，仓库 Settings → Secrets and variables → Actions 里新建）：
+  - **用 Pro/Max 订阅额度（推荐）**：在终端运行 `claude setup-token` 生成令牌，存为 `CLAUDE_CODE_OAUTH_TOKEN`。云端会安装 Claude Code，用 Sonnet 分析，且**只分析规则判定为「重大利多」的新闻**（每次最多 6 条），节省额度。额度和你平时使用 Claude 共用。
+  - **用 API Key（按量付费）**：存为 `ANTHROPIC_API_KEY`，用 claude-opus-5-5，每次最多分析 12 条。
+  - 两个都配置时优先用订阅令牌。令牌失效或额度用完时自动退回规则引擎，网页「分析引擎」处会显示原因。
 - 数据：数据库和缓存在 gh-pages 分支的 `state/` 下，每次只保留最新一份提交，自动删除 30 天前的数据。
 - 注意：
   - GitHub 的定时任务高峰期常延迟 5–30 分钟，偶尔跳过；页面会提示“云端定时可能延迟”。
@@ -71,6 +74,8 @@ export ANTHROPIC_API_KEY=sk-ant-...
 | `LLM_MAX_ITEMS` | 12 | 每次扫描最多送 Claude 的条数（控制成本） |
 | `LLM_MODEL` | claude-opus-5-5 | 模型 |
 | `LLM_EFFORT` | medium | 思考深度 low/medium/high |
+| `LLM_CLI_MODEL` | sonnet | 订阅通道（Claude Code）使用的模型 |
+| `LLM_CLI_MAX_ITEMS` | 6 | 订阅通道每次最多分析条数 |
 | `LLM_ENABLED` | 1 | 设为 0 只用规则引擎 |
 | `ALWAYS_SCAN` | 0 | 设为 1 全天扫描 |
 
