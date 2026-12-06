@@ -125,6 +125,22 @@ def _post(url: str, secret: str, **kw) -> dict:
         return {"_error": f"网络错误：{_mask(str(e), secret)[:160]}"}
 
 
+def _wecom_shape(raw: str, key: str) -> str:
+    """只描述 Webhook 的格式（不泄露内容），帮助排查复制错误。正常 key 是 36 位 UUID。"""
+    parts = [f"填写内容长度 {len(raw)}",
+             "含 key=" if "key=" in raw else "不含 key=",
+             f"key 长度 {len(key)}"]
+    if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", key):
+        parts.append("key 格式正常（可能机器人已被删除或不是这个群的地址）")
+    else:
+        parts.append("key 不是 36 位 xxxxxxxx-xxxx-… 格式")
+        if raw.startswith("http") and "qyapi.weixin.qq.com" not in raw:
+            parts.append("地址不是 qyapi.weixin.qq.com 开头")
+        if any(c.isspace() for c in raw) or any(ord(c) > 127 for c in raw):
+            parts.append("含空格/换行或中文字符")
+    return "，".join(parts)
+
+
 def _send_wecom(title: str, blocks: list[str], header: str) -> tuple[bool, str]:
     v = _env("WECOM_WEBHOOK")
     key = v.split("key=", 1)[1].split("&")[0] if "key=" in v else v
@@ -132,7 +148,8 @@ def _send_wecom(title: str, blocks: list[str], header: str) -> tuple[bool, str]:
     for content in _pack_wecom(blocks, header):
         d = _post(url, key, json={"msgtype": "markdown", "markdown": {"content": content}})
         if d.get("errcode") != 0:
-            return False, d.get("_error") or f"errcode {d.get('errcode')}：{d.get('errmsg')}"
+            msg = d.get("_error") or f"errcode {d.get('errcode')}：{str(d.get('errmsg'))[:40]}"
+            return False, f"{msg}（{_wecom_shape(v, key)}）"
     return True, "ok"
 
 
