@@ -36,10 +36,12 @@ GitHub Actions（交易时段每 5 分钟）
 
 | Secret 名称 | 推送到 | 获取方式 |
 |---|---|---|
-| `WECOM_WEBHOOK` | 企业微信群 | 企业微信建群（至少 3 人，可拉同事或家人）→ 群设置 → 消息推送/群机器人 → 添加 → 复制 Webhook 地址 |
-| `WXPUSHER_SPT` | 个人微信（推荐） | 打开 https://wxpusher.zjiecode.com/docs/ →「极简推送 SPT」，用微信扫页面上的二维码，获得 `SPT_` 开头的令牌，免费 |
+| `WECOM_WEBHOOK` | 企业微信群（推荐，手机企业微信实时提醒） | 企业微信建群（至少 3 人，可拉同事或家人）→ 群设置 → 消息推送/群机器人 → 添加 → 复制 Webhook 地址 |
+| `WXPUSHER_SPT` | 个人微信 | 打开 https://wxpusher.zjiecode.com/docs/ →「极简推送 SPT」，用微信扫页面上的二维码，获得 `SPT_` 开头的令牌，免费 |
 | `PUSHPLUS_TOKEN` | 个人微信 | https://www.pushplus.plus 微信登录 → 一对一推送 → 复制 token（按页面提示完成认证） |
 | `SERVERCHAN_SENDKEY` | 个人微信 | https://sct.ftqq.com 微信登录 → SendKey（免费版每天条数很少，适合低频） |
+
+> 注意：WxPusher 已提示「微信公众号无法推送」，消息只进它的历史记录，不会在微信里弹提醒，要装 WxPusher APP 才有通知；PushPlus、Server酱 同样依赖公众号，可能有相同限制。
 
 配置后到 Actions →「云端扫描」→ Run workflow，勾选「只发一条微信测试消息」即可验证。任一渠道失败时这次运行会显示红色，日志里有原因（密钥已打码）。
 
