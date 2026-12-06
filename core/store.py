@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS news (
     id TEXT PRIMARY KEY, source TEXT, time TEXT, title TEXT, content TEXT, url TEXT,
     secids TEXT, importance REAL, sentiment REAL, label TEXT, event_type TEXT,
     keywords TEXT, themes TEXT, boards TEXT, analysis TEXT, analyzed_by TEXT,
-    is_major INTEGER DEFAULT 0, scan_id INTEGER, created_at TEXT
+    is_major INTEGER DEFAULT 0, scan_id INTEGER, created_at TEXT, notified INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_news_time ON news(time);
 CREATE TABLE IF NOT EXISTS signals (
@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS scans (
     mode TEXT, error TEXT
 );
 """)
+# 旧数据库升级：新增「是否已推送」列
+if "notified" not in {r[1] for r in _conn.execute("PRAGMA table_info(news)")}:
+    _conn.execute("ALTER TABLE news ADD COLUMN notified INTEGER DEFAULT 0")
 _conn.commit()
 
 JSON_COLS = {"secids", "keywords", "themes", "boards", "analysis"}

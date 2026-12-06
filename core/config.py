@@ -36,6 +36,12 @@ KEEP_DAYS = int(os.environ.get("KEEP_DAYS", "30"))
 # 设为 0 可强制只用规则引擎
 LLM_ENABLED = os.environ.get("LLM_ENABLED", "1") == "1"
 
+# 微信推送（渠道密钥见 core/notify.py）：只推最近 N 分钟内新出现的重大利多
+NOTIFY_ENABLED = os.environ.get("NOTIFY_ENABLED", "1") == "1"
+NOTIFY_MAX_AGE_MIN = int(os.environ.get("NOTIFY_MAX_AGE_MIN", "60"))
+NOTIFY_MIN_IMPORTANCE = int(os.environ.get("NOTIFY_MIN_IMPORTANCE", "0"))   # 0=所有重大利多都推
+SITE_URL = os.environ.get("SITE_URL", "https://news.miniso.ai")
+
 HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",

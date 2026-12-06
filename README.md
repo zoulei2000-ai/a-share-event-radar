@@ -18,12 +18,32 @@ GitHub Actions（交易时段每 5 分钟）
   - **用 Pro/Max 订阅额度（推荐）**：在终端运行 `claude setup-token` 生成令牌，存为 `CLAUDE_CODE_OAUTH_TOKEN`。云端会安装 Claude Code，用 Sonnet 分析，且**只分析规则判定为「重大利多」的新闻**（每次最多 6 条），节省额度。额度和你平时使用 Claude 共用。
   - **用 API Key（按量付费）**：存为 `ANTHROPIC_API_KEY`，用 claude-opus-5-5，每次最多分析 12 条。
   - 两个都配置时优先用订阅令牌。令牌失效或额度用完时自动退回规则引擎，网页「分析引擎」处会显示原因。
+- 微信推送（可选，见下节）：发现新的重大利多后推送到企业微信群和/或个人微信。
 - 数据：数据库和缓存在 gh-pages 分支的 `state/` 下，每次只保留最新一份提交，自动删除 30 天前的数据。
 - 注意：
   - GitHub 的定时任务高峰期常延迟 5–30 分钟，偶尔跳过；页面会提示“云端定时可能延迟”。
   - 运行环境是海外 IP，东方财富/新浪偶尔可能限流；网页上的价格由你的浏览器直接拉取，不受影响。
   - 公开仓库 60 天没有提交时，GitHub 会自动停用定时任务，到 Actions 页面重新启用即可。
   - 私有仓库使用 GitHub Pages 需要付费账户；公开仓库 Actions 与 Pages 均免费。
+
+## 微信推送
+
+每次扫描发现**新的重大利多**，就把标题、受益股（信号时涨幅 + 建议）、Claude 的建议和风险、原文链接合成一条消息推送出去。
+
+- 同一条新闻只推一次；推送失败时，下次扫描会重试（发现后 60 分钟内）。
+- 夜间和周末发布的利多，会在开盘前第一次扫描（9:15）时推送。
+- 渠道配置了哪个就推哪个，可以同时配置多个。密钥都存为仓库 Secrets（Settings → Secrets and variables → Actions），也可以在终端用 `gh secret set 名称 --repo zoulei2000-ai/a-share-event-radar` 粘贴保存。
+
+| Secret 名称 | 推送到 | 获取方式 |
+|---|---|---|
+| `WECOM_WEBHOOK` | 企业微信群 | 企业微信建群（至少 3 人，可拉同事或家人）→ 群设置 → 消息推送/群机器人 → 添加 → 复制 Webhook 地址 |
+| `WXPUSHER_SPT` | 个人微信（推荐） | 打开 https://wxpusher.zjiecode.com/docs/ →「极简推送 SPT」，用微信扫页面上的二维码，获得 `SPT_` 开头的令牌，免费 |
+| `PUSHPLUS_TOKEN` | 个人微信 | https://www.pushplus.plus 微信登录 → 一对一推送 → 复制 token（按页面提示完成认证） |
+| `SERVERCHAN_SENDKEY` | 个人微信 | https://sct.ftqq.com 微信登录 → SendKey（免费版每天条数很少，适合低频） |
+
+配置后到 Actions →「云端扫描」→ Run workflow，勾选「只发一条微信测试消息」即可验证。任一渠道失败时这次运行会显示红色，日志里有原因（密钥已打码）。
+
+可调参数：`NOTIFY_ENABLED`（0=关闭推送）、`NOTIFY_MIN_IMPORTANCE`（只推重要度不低于此值的，默认 0 即全部重大利多）、`NOTIFY_MAX_AGE_MIN`（默认 60）。
 
 ## 本地运行
 
@@ -91,6 +111,7 @@ core/sources.py    新闻源
 core/market.py     股票池、行情（东方财富优先，被限流时自动切换新浪）、交易时段
 core/rules.py      规则引擎 + 操作建议
 core/llm.py        Claude 分析
+core/notify.py     微信推送（企业微信群机器人 / WxPusher / PushPlus / Server酱）
 core/scanner.py    扫描流程 + 定时调度
 core/store.py      SQLite（data/monitor.db）
 static/            仪表盘前端

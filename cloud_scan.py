@@ -3,6 +3,7 @@
 用法：
     DATA_DIR=site/state python cloud_scan.py --out site          # 定时：仅交易时段内才扫描
     DATA_DIR=site/state python cloud_scan.py --out site --force  # 手动：任何时间都扫描
+    DATA_DIR=site/state python cloud_scan.py --notify-test       # 只发一条微信测试消息
 """
 from __future__ import annotations
 
@@ -11,9 +12,10 @@ import json
 import logging
 import os
 import shutil
+import sys
 from pathlib import Path
 
-from core import market, scanner
+from core import market, notify, scanner
 from core.config import BASE_DIR
 from core.dashboard import build_dashboard, build_status
 
@@ -59,7 +61,22 @@ def main() -> None:
     ap.add_argument("--out", default="site")
     ap.add_argument("--force", action="store_true", help="忽略交易时段限制")
     ap.add_argument("--reanalyze", type=int, default=0, help="扫描后把最近 N 条规则判定的重大利多交给 Claude 重新分析")
+    ap.add_argument("--notify-test", action="store_true", help="向已配置的微信渠道发一条测试消息")
     args = ap.parse_args()
+
+    if args.notify_test:
+        chans = notify.channels()
+        if not chans:
+            log.error("没有配置任何推送渠道（WECOM_WEBHOOK / WXPUSHER_SPT / PUSHPLUS_TOKEN / SERVERCHAN_SENDKEY）")
+            sys.exit(1)
+        log.info("测试推送渠道：%s", "、".join(chans))
+        results = notify.send_test()
+        for r in results:
+            log.info("%s：%s", r["channel"], "成功" if r["ok"] else "失败 " + r["msg"])
+        set_output("scanned", "false")
+        if not all(r["ok"] for r in results):
+            sys.exit(1)
+        return
 
     t = market.now()
     if not args.force and not in_cloud_window(t):

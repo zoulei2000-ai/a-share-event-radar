@@ -7,7 +7,7 @@ import re
 import threading
 import time
 
-from . import llm, market, rules, sources, store
+from . import llm, market, notify, rules, sources, store
 from .config import ALWAYS_SCAN, LLM_CLI_MAX_ITEMS, LLM_MAX_ITEMS, LLM_MIN_IMPORTANCE, MAJOR_THRESHOLD
 from .market import universe
 
@@ -259,6 +259,21 @@ def run_scan(trigger: str = "定时") -> dict | None:
             store.insert_news(n)
         result["major"] = sum(1 for n in fresh if n["is_major"] and n["label"] == "利好")
         store.prune()
+
+        # 微信推送：新的重大利多（失败不影响扫描结果；首次建库时抓到的历史新闻不推）
+        try:
+            if first_run:
+                store.execute("UPDATE news SET notified = 1 WHERE notified = 0")
+            state["progress"] = "微信推送"
+            pushed = notify.notify_new() if not first_run else {"sent": 0}
+            if pushed["sent"]:
+                result["pushed"] = pushed
+                bad = [f"{r['channel']} {r['msg']}" for r in pushed["results"] if not r["ok"]]
+                if bad:
+                    result["error"] = "；".join(filter(None, [result["error"], "推送失败：" + "；".join(bad)]))
+        except Exception as e:
+            log.exception("推送失败")
+            result["error"] = "；".join(filter(None, [result["error"], f"推送失败：{type(e).__name__}"]))
     except Exception as e:  # 记录错误但不让调度线程退出
         log.exception("扫描失败")
         result["error"] = str(e)

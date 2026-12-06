@@ -18,6 +18,10 @@ on:
         description: "扫描后让 Claude 重新分析最近几条重大利多（0=不分析，用于验证 Claude）"
         type: string
         default: "0"
+      notify_test:
+        description: "只发一条微信测试消息（不扫描），用于确认推送配置"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -51,7 +55,7 @@ jobs:
       - run: pip install -r requirements.txt
 
       - name: 安装 Claude Code（仅在配置了订阅令牌时）
-        if: env.HAS_CC_TOKEN == 'true'
+        if: env.HAS_CC_TOKEN == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.notify_test)
         run: npm install -g @anthropic-ai/claude-code && claude --version
 
       - name: 扫描并生成网站
@@ -61,7 +65,12 @@ jobs:
           # 二选一：订阅令牌优先（claude setup-token 生成），没有则用 API Key
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: python cloud_scan.py --out site ${{ github.event_name == 'workflow_dispatch' && inputs.force && '--force' || '' }} --reanalyze ${{ github.event_name == 'workflow_dispatch' && inputs.reanalyze || '0' }}
+          # 微信推送（配置哪个推哪个，可多选）
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          WXPUSHER_SPT: ${{ secrets.WXPUSHER_SPT }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+        run: python cloud_scan.py --out site ${{ github.event_name == 'workflow_dispatch' && inputs.force && '--force' || '' }} --reanalyze ${{ github.event_name == 'workflow_dispatch' && inputs.reanalyze || '0' }} ${{ github.event_name == 'workflow_dispatch' && inputs.notify_test && '--notify-test' || '' }}
 
       - name: 发布到 gh-pages
         if: steps.scan.outputs.scanned == 'true'
