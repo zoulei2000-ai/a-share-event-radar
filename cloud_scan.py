@@ -6,9 +6,9 @@
     DATA_DIR=site/state python cloud_scan.py --notify-test       # 只发一条微信测试消息
     DATA_DIR=site/state python cloud_scan.py --out site --loop   # 定时：常驻到本时段收盘，每 5 分钟扫描并发布
 
-为什么要 --loop：GitHub 的定时任务高峰期常延迟几十分钟甚至跳过，不能靠它每 5 分钟触发一次。
-改为每个扫描窗口（白天 A股/港股、夜间美股）触发一次（多设几个备用时间点），由本进程自己每 5 分钟扫描、
-自己推送到 gh-pages。
+为什么要 --loop：GitHub 的定时任务很不可靠（本仓库甚至一次都没触发过），不能靠它每 5 分钟触发一次。
+改为常驻运行：本进程自己在扫描窗口内每 5 分钟扫描、推送到 gh-pages，窗口之间等待；
+单次运行满 5 小时 20 分退出，工作流最后一步自动启动下一个运行接力（定时任务只作备用）。
 """
 from __future__ import annotations
 
@@ -95,44 +95,39 @@ def deploy(out: Path) -> bool:
     return True
 
 
-# GitHub Actions 单个任务最长 6 小时：常驻超过这个时长就退出，由排队的下一个定时启动接着跑
+# GitHub Actions 单个任务最长 6 小时：运行满这个时长就退出，由工作流最后一步启动下一个运行接力
 MAX_LOOP = timedelta(hours=5, minutes=20)
 
 
 def run_loop(out: Path) -> None:
-    """常驻到本扫描窗口结束（白天 A股/港股 或 夜间美股）：每 5 分钟（对齐整 5 分）扫描 → 导出 → 发布。"""
-    t0 = market.now()
-    win = market.current_window(t0)
-    if not win:
-        nxt = next((w for w in market.scan_windows(t0) if w[0] > t0), None)
-        if nxt and nxt[0] - t0 <= timedelta(minutes=30):
-            win = nxt
-        else:
-            log.info("北京时间 %s 不在扫描窗口，退出（下一个窗口 %s）", t0.strftime("%Y-%m-%d %H:%M"),
-                     nxt[0].strftime("%m-%d %H:%M") if nxt else "--")
-            return
-    start, end, name = win
-    if t0 < start:
-        log.info("等待到 %s 开始扫描", start.strftime("%H:%M"))
-        time.sleep((start - t0).total_seconds())
-    deadline = min(end, t0 + MAX_LOOP)
-    log.info("%s窗口：常驻扫描到 %s", name, deadline.strftime("%m-%d %H:%M"))
+    """常驻运行 MAX_LOOP：扫描窗口内（白天 A股/港股、夜间美股）每 5 分钟（对齐整 5 分）扫描 → 导出 → 发布；
+    窗口之间（午休、收盘后、周末）就等待，到下一个窗口自动继续。到时退出，由工作流接力启动下一个运行。"""
+    deadline = market.now() + MAX_LOOP
+    log.info("常驻运行到 %s", deadline.strftime("%m-%d %H:%M"))
     last_deploy = None
-    while True:
+    while market.now() < deadline:
         t = market.now()
+        win = market.current_window(t, grace_min=0)
+        if not win:
+            nxt = next((w for w in market.scan_windows(t, days=3) if w[0] > t), None)
+            wake = min(nxt[0], deadline) if nxt else deadline
+            log.info("不在扫描窗口，等待到 %s%s", wake.strftime("%m-%d %H:%M"),
+                     f"（{nxt[2]}窗口开始）" if nxt and wake == nxt[0] else "（交给下一个运行）")
+            time.sleep(max(5.0, (wake - market.now()).total_seconds()))
+            continue
         res = scanner.run_scan("云端定时")
         log.info("扫描结果：%s", res)
         export_site(out)
         nxt = t.replace(second=0, microsecond=0) + timedelta(minutes=SCAN_INTERVAL_MIN - t.minute % SCAN_INTERVAL_MIN)
-        final = nxt > deadline
-        # GitHub Pages 每小时构建次数有软限制：有新快讯、距上次发布满 10 分钟或本次常驻最后一次时才发布
+        final = nxt > win[1] or nxt >= deadline
+        # GitHub Pages 每小时构建次数有软限制：有新快讯、距上次发布满 10 分钟、窗口最后一次或本运行最后一次才发布
         if (res or {}).get("new") or final or last_deploy is None or t - last_deploy >= timedelta(minutes=10):
             if deploy(out):
                 last_deploy = t
-        if final:
+        if nxt >= deadline:
             break
         time.sleep(max(5.0, (nxt - market.now()).total_seconds()))
-    log.info("本次常驻扫描结束")
+    log.info("本次常驻运行结束")
 
 
 def main() -> None:

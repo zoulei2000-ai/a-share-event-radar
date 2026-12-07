@@ -1,18 +1,16 @@
 name: 云端扫描
+# 测试推送单独命名，接力步骤据此区分
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.notify_test && '测试推送' || '云端扫描' }}
 
 on:
   schedule:
+    # 备用：GitHub 定时任务很不可靠（本仓库建好后一次都没触发过），主要靠“接力”——
+    # 每个运行常驻 5 小时 20 分（扫描窗口内每 5 分钟扫描，窗口之间等待），结束时最后一步自动启动下一个运行。
+    # 接力链因故中断时，下面的定时（如果 GitHub 触发了）或手动 Run workflow（勾选「常驻」）都能重新接上。
     # GitHub 定时用 UTC：北京时间 = UTC + 8。
-    # GitHub 定时高峰期常延迟甚至跳过，所以不靠它每 5 分钟触发：每个扫描窗口设几个“启动点”，
-    # 第一个启动的运行常驻到窗口结束（--loop），每 5 分钟扫描、推送、发布；后面的启动点排队，
-    # 等前一个结束后发现窗口已结束就直接退出（单次运行最长 6 小时，超时前退出由排队的接着跑）。
-    # 白天（A股/港股）扫描窗口 8:30–12:00、13:00–16:00，启动点北京时间 8:20 8:50 9:20 10:20 11:20 12:50 13:50 14:50
-    - cron: "20,50 0 * * 1-5"
-    - cron: "20 1-3 * * 1-5"
-    - cron: "50 4-6 * * 1-5"
-    # 夜间（美股）窗口：冬令时北京 22:15–次日 5:00，夏令时 21:15–4:00；启动点每小时一次，开盘附近加密
-    - cron: "5 13-20 * * 1-5"
-    - cron: "35 13,14 * * 1-5"
+    - cron: "20 0 * * 1-5"     # 08:20
+    - cron: "50 4 * * 1-5"     # 12:50
+    - cron: "5 13,14 * * 1-5"  # 21:05、22:05（美股）
   workflow_dispatch:
     inputs:
       force:
@@ -24,7 +22,7 @@ on:
         type: string
         default: "0"
       loop:
-        description: "常驻到本扫描窗口结束，每 5 分钟扫描（定时任务没启动时手动补）"
+        description: "常驻扫描（接力链中断时勾选此项重新启动）"
         type: boolean
         default: false
       notify_test:
@@ -34,6 +32,7 @@ on:
 
 permissions:
   contents: write
+  actions: write   # 接力：运行结束时启动下一个运行
 
 concurrency:
   # 测试推送不碰数据，单独排队，不用等常驻扫描结束
@@ -101,3 +100,22 @@ jobs:
           user_name: github-actions[bot]
           user_email: 41898282+github-actions[bot]@users.noreply.github.com
           commit_message: "扫描结果"
+
+      - name: 接力：确保有下一个常驻扫描
+        # 任何扫描运行结束（成功、失败或被取消）都检查：没有其它排队/运行中的扫描，就启动一个常驻扫描接上。
+        # 要彻底停止：到 Actions 页面对本工作流点 Disable workflow。
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.notify_test)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh run list -R "$GITHUB_REPOSITORY" -w scan.yml -L 30 --json databaseId,status,displayTitle \
+            -q '[.[] | select(.databaseId != ${{ github.run_id }}) | select(.displayTitle != "测试推送")
+                 | select(.status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested" or .status == "in_progress")] | length')
+          if [ "$n" = "0" ]; then
+            # 本次运行出错时先等 10 分钟再接力，避免代码有错时不停地启动新运行
+            if [ "${{ job.status }}" != "success" ]; then echo "本次运行未成功，10 分钟后接力"; sleep 600; fi
+            gh workflow run scan.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f loop=true -f force=false
+            echo "已启动下一个常驻扫描"
+          else
+            echo "已有 $n 个扫描在排队或运行，不重复启动"
+          fi
