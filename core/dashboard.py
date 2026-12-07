@@ -7,8 +7,9 @@ from . import llm, market, rules, scanner, store
 from .config import MAJOR_THRESHOLD, SCAN_INTERVAL_MIN
 from .market import universe
 
-INDICES = (("000001", "1.000001", "上证指数"), ("399001", "0.399001", "深证成指"),
-           ("399006", "0.399006", "创业板指"), ("000688", "1.000688", "科创50"))
+INDICES = (("000001", "1.000001", "上证指数"), ("399006", "0.399006", "创业板指"),
+           ("HSI", "100.HSI", "恒生指数"), ("HSTECH", "124.HSTECH", "恒生科技"),
+           ("NDX", "100.NDX", "纳斯达克"), ("SPX", "100.SPX", "标普500"))
 
 
 def build_status(cloud: bool = False) -> dict:
@@ -28,6 +29,10 @@ def build_status(cloud: bool = False) -> dict:
     return {
         "now": t.strftime("%Y-%m-%d %H:%M:%S"),
         "phase": market.market_phase(t),
+        "phases": market.market_phases(t),
+        # 接下来 3 天的自动扫描窗口（网页据此显示下次扫描时间）
+        "windows": [[a.strftime("%Y-%m-%d %H:%M:%S"), b.strftime("%Y-%m-%d %H:%M:%S"), name]
+                    for a, b, name in market.scan_windows(t, days=3) if b >= t],
         "always": always,
         "interval_min": SCAN_INTERVAL_MIN,
         "next_scan": nxt.strftime("%Y-%m-%d %H:%M:%S") if nxt else None,
@@ -46,14 +51,17 @@ def build_dashboard(hours: int) -> dict:
     since = (market.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
     universe.ensure()
 
-    news = store.query("SELECT id, source, time, title, content, url, importance, label, event_type, keywords, "
+    news = store.query("SELECT id, source, time, title, content, url, secids, importance, label, event_type, keywords, "
                        "themes, boards, analysis, analyzed_by, is_major FROM news "
                        "WHERE time >= ? AND label = '利好' ORDER BY time DESC LIMIT 400", (since,))
     sigs = store.query("SELECT s.*, n.title AS news_title, n.time AS news_time FROM signals s "
                        "JOIN news n ON n.id = s.news_id WHERE n.time >= ? AND s.direction = '利好' "
                        "ORDER BY n.time DESC", (since,))
 
-    secids = [universe.stocks[s["code"]]["secid"] for s in sigs if s["code"] in universe.stocks]
+    for s in sigs:
+        s["secid"] = universe.secid(s["code"], s["market"])
+        s["mkt"] = market.mkt_of(s["code"])
+    secids = [s["secid"] for s in sigs if s["secid"]]
     board_count: dict[str, dict] = {}
     for n in news:
         for b in n.get("boards") or []:
@@ -69,17 +77,20 @@ def build_dashboard(hours: int) -> dict:
     by_news: dict[str, list] = {}
     for s in sigs:
         s["live"] = live(s["code"])
-        s["secid"] = (universe.stocks.get(s["code"]) or {}).get("secid")
         by_news.setdefault(s["news_id"], []).append(s)
     for n in news:
         n["signals"] = by_news.get(n["id"], [])
+        # 新闻涉及的市场（网页按市场筛选用）：标注的个股 + 受益股；都没有时视为 A股
+        mk = {market.mkt_of_em(x.partition(".")[0]) for x in (n.pop("secids", None) or [])}
+        mk |= {s["mkt"] for s in n["signals"]}
+        n["mkts"] = sorted(m for m in mk if m) or ["A"]
 
     # 受益股排行（按股票聚合）
     agg: dict[str, dict] = {}
     for s in sorted(sigs, key=lambda x: x["created_at"]):
         e = agg.get(s["code"])
         if e is None:
-            e = agg[s["code"]] = {"code": s["code"], "name": s["name"], "market": s["market"],
+            e = agg[s["code"]] = {"code": s["code"], "name": s["name"], "market": s["market"], "mkt": s["mkt"],
                                   "secid": s["secid"], "count": 0, "score": 0.0,
                                   "first_price": s["price_at_signal"], "first_time": s["news_time"],
                                   "relations": set(), "logics": [], "news": []}

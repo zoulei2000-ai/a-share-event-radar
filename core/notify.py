@@ -16,8 +16,8 @@ from datetime import timedelta
 import requests
 
 from . import store
-from .config import NOTIFY_ENABLED, NOTIFY_MAX_AGE_MIN, NOTIFY_MIN_IMPORTANCE, SITE_URL
-from .market import now
+from .config import NOTIFY_ENABLED, NOTIFY_MAX_AGE_MIN, NOTIFY_MIN_IMPORTANCE, NOTIFY_QUIET, SITE_URL
+from .market import MKT_LABEL, mkt_of, now
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +68,9 @@ def _block(n: dict, wecom: bool) -> str:
             s = sigs.get(b["code"], {})
             pct = _fmt_pct(s.get("pct_at_signal"), wecom)
             act = s.get("action") or ""
-            lines.append(f"- {b['name']} {b['code']}（{b.get('relation', '')}）{pct}"
+            mk = mkt_of(b["code"])
+            tag = "" if mk == "A" else MKT_LABEL[mk] + " "
+            lines.append(f"- {b['name']} {tag}{b['code']}（{b.get('relation', '')}）{pct}"
                          + (f" → **{act}**" if act else ""))
     if a.get("advice"):
         lines.append(f"**建议**：{a['advice']}")
@@ -211,26 +213,48 @@ def send(news: list[dict], prefix: str = "") -> list[dict]:
 
 
 # ---------------- 扫描后调用 ----------------
+def _quiet_bounds(t):
+    """返回 (是否处于免打扰, 最近一次免打扰的开始, 结束)。NOTIFY_QUIET 形如 22:00-08:30，可跨午夜；留空表示不免打扰。"""
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*", NOTIFY_QUIET or "")
+    if not m:
+        return False, None, None
+    a = t.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+    b = t.replace(hour=int(m.group(3)), minute=int(m.group(4)), second=0, microsecond=0)
+    if b <= a:
+        b += timedelta(days=1)        # 跨午夜
+    if t < a:
+        a, b = a - timedelta(days=1), b - timedelta(days=1)
+    return a <= t < b, a, b
+
+
 def pending() -> list[dict]:
     """待推送：本系统 NOTIFY_MAX_AGE_MIN 分钟内新发现、尚未推送的重大利多（推送失败时下次扫描会重试）。
-    按「发现时间」而不是新闻时间判断，夜间/周末发布的利多会在开盘前第一次扫描时推送；新闻本身超过 3 天则不推。"""
+    按「发现时间」而不是新闻时间判断，夜间/周末发布的利多会在开盘前第一次扫描时推送；新闻本身超过 3 天则不推。
+    免打扰期间发现的重大利多，在免打扰结束后的第一次扫描时一起推送。"""
     t = now()
-    found_after = (t - timedelta(minutes=NOTIFY_MAX_AGE_MIN)).strftime("%Y-%m-%d %H:%M:%S")
+    found_after = t - timedelta(minutes=NOTIFY_MAX_AGE_MIN)
+    quiet, qa, qb = _quiet_bounds(t)
+    if qa and not quiet and t - qb < timedelta(hours=3):   # 免打扰刚结束：补推这段时间发现的
+        found_after = min(found_after, qa)
     news_after = (t - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
     return store.query("SELECT * FROM news WHERE is_major = 1 AND label = '利好' AND notified = 0 "
                        "AND importance >= ? AND created_at >= ? AND time >= ? "
                        "ORDER BY importance DESC, time DESC LIMIT 8",
-                       (NOTIFY_MIN_IMPORTANCE, found_after, news_after))
+                       (NOTIFY_MIN_IMPORTANCE, found_after.strftime("%Y-%m-%d %H:%M:%S"), news_after))
 
 
 def notify_new() -> dict:
-    """推送新的重大利多；任一渠道成功即标记为已推送。"""
+    """推送新的重大利多；任一渠道成功即标记为已推送。免打扰时段内先攒着。"""
     if not NOTIFY_ENABLED or not channels():
         return {"sent": 0, "results": []}
+    quiet, _, qb = _quiet_bounds(now())
+    if quiet:
+        return {"sent": 0, "results": [], "quiet": True}
     news = pending()
     if not news:
         return {"sent": 0, "results": []}
-    results = send(news)
+    night = qb and [n for n in news if (n.get("created_at") or "") < qb.strftime("%Y-%m-%d %H:%M:%S")]
+    results = send(news, prefix="【夜间汇总】" if night else "")
     if any(r["ok"] for r in results):
         marks = ",".join("?" * len(news))
         store.execute(f"UPDATE news SET notified = 1 WHERE id IN ({marks})", [n["id"] for n in news])

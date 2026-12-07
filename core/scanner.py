@@ -31,12 +31,17 @@ def _is_dup(bg: set[str], pool: list[set[str]]) -> bool:
 
 # ---------------- 关联识别 ----------------
 def _split_secids(secids: list[str]) -> tuple[list[dict], list[str], bool]:
+    """新闻标注的代码 → 直接关联个股（A股/港股/美股）、A股板块、是否只关联其它海外市场。"""
     direct, boards = [], []
     foreign = False
     for sid in secids:
         mkt, _, code = sid.partition(".")
         if mkt in ("0", "1") and re.fullmatch(r"\d{6}", code):
             s = universe.stocks.get(code)
+            if s:
+                direct.append(s)
+        elif market.mkt_of_em(mkt) in ("HK", "US"):
+            s = universe.stocks.get(code) or universe.add_foreign(sid)
             if s:
                 direct.append(s)
         elif mkt == "90" and code.startswith("BK"):
@@ -72,17 +77,34 @@ def _rule_analysis(n: dict, direct: list[dict], boards: list[dict]) -> dict:
             "advice": adv, "risk": "规则引擎基于关键词判断，可能误判消息性质或已被市场预期"}
 
 
+LLM_MKT = {"A股": "A", "港股": "HK", "美股": "US"}
+
+
 def _validate_llm_stocks(lst: list[dict]) -> list[dict]:
-    out = []
+    """核对 Claude 给出的股票：代码/名称必须能在股票池或行情里查到，否则丢弃（防止模型幻觉）。"""
+    out, unknown = [], []
     for x in lst or []:
-        s = universe.lookup(x.get("code", "")) or universe.lookup(x.get("name", ""))
-        # 代码与名称不符时以名称为准，均查不到则丢弃（防止模型幻觉）
+        mk = LLM_MKT.get(x.get("market"))
+        s = universe.lookup(x.get("code", ""), mk) or universe.lookup(x.get("name", ""), mk)
+        # 代码与名称不符时以名称为准
         if s and x.get("name") and s["name"] != x["name"]:
-            s2 = universe.lookup(x["name"])
+            s2 = universe.lookup(x["name"], mk)
             s = s2 or s
         if s:
             out.append(dict(x, code=s["code"], name=s["name"]))
-    return out
+        elif mk in ("HK", "US"):  # 股票池外的港美股（如小市值美股）：用行情接口确认存在
+            unknown.append((x, market.norm_code(x.get("code", ""), mk), mk))
+    if unknown:
+        sids = [f"116.{c}" if mk == "HK" else f"{em}.{c}" for _, c, mk in unknown
+                for em in ((116,) if mk == "HK" else (105, 106, 107))]
+        q = market.quotes(sids)
+        for x, c, mk in unknown:
+            if c in q and q[c].get("price"):
+                s = universe.add_foreign(f"{q[c]['market']}.{c}")
+                s["name"] = q[c]["name"] or s["name"]
+                out.append(dict(x, code=c, name=s["name"]))
+    seen = set()
+    return [x for x in out if not (x["code"] in seen or seen.add(x["code"]))]
 
 
 def _apply_llm(n: dict, a: dict) -> None:
@@ -101,7 +123,7 @@ def _write_signals(news: list[dict], now_s: str) -> int:
     """为重大利多新闻的受益股写入信号（记录信号时价格），返回条数。"""
     rows = [(n, b) for n in news if n["is_major"] and n["label"] == "利好"
             for b in (n.get("analysis") or {}).get("beneficiaries", [])]
-    q = market.quotes([universe.stocks[b["code"]]["secid"] for _, b in rows if b["code"] in universe.stocks])
+    q = market.quotes([universe.secid(b["code"]) for _, b in rows if universe.secid(b["code"])])
     for n, s in rows:
         qq = q.get(s["code"], {})
         conf = float(s.get("confidence") or 0.5)
@@ -125,7 +147,8 @@ def reanalyze(limit: int = 3) -> dict:
         return {"sent": len(rows), "analyzed": 0, "backend": llm.backend(), "error": "无可分析新闻或 Claude 未配置"}
     payload = []
     for n in rows:
-        names = [f"{b['name']}({b['code']})" for b in (n.get("analysis") or {}).get("beneficiaries", [])]
+        names = [f"{b['name']}({market.MKT_LABEL.get(market.mkt_of(b['code']))} {b['code']})"
+                 for b in (n.get("analysis") or {}).get("beneficiaries", [])]
         payload.append({"id": n["id"], "time": n["time"], "title": n["title"], "content": n["content"],
                         "hints": ("个股：" + "、".join(names)) if names else ""})
     res = llm.analyze_batch(payload)
@@ -197,11 +220,15 @@ def run_scan(trigger: str = "定时") -> dict | None:
         if unknown:
             for bk, x in market.quotes([f"90.{b}" for b in unknown]).items():
                 universe.remember_board(bk, x["name"])
-        # 关联个股市值（用于计算 订单/收购金额 占市值比）
+        # 关联个股行情：A股市值用于计算 订单/收购金额 占市值比；股票池外的港美股用行情补全名称
         dq = market.quotes([s["secid"] for n in fresh for s in n["_direct"]])
+        for s in {s["code"]: s for n in fresh for s in n["_direct"]}.values():
+            if s["name"] == s["code"] and (dq.get(s["code"]) or {}).get("name"):
+                s["name"] = dq[s["code"]]["name"]
         for n in fresh:
             direct, bks = n["_direct"], n["_bks"]
-            mcaps = [dq[s["code"]]["mcap"] for s in direct[:1] if (dq.get(s["code"]) or {}).get("mcap")]
+            mcaps = [dq[s["code"]]["mcap"] for s in direct[:1]
+                     if s.get("mkt", "A") == "A" and (dq.get(s["code"]) or {}).get("mcap")]
             mcap_yi = mcaps[0] / 1e8 if mcaps else None
             n.update(rules.analyze(n["title"], n["content"], len(direct), len(bks), n["_foreign"], mcap_yi))
             if not bks:
@@ -233,7 +260,8 @@ def run_scan(trigger: str = "定时") -> dict | None:
                 state["progress"] = f"Claude 分析 {len(cands)} 条"
                 payload = [{"id": n["id"], "time": n["time"], "title": n["title"], "content": n["content"],
                             "hints": "；".join(filter(None, [
-                                "个股：" + "、".join(f"{s['name']}({s['code']})" for s in n["_direct"]) if n["_direct"] else "",
+                                "个股：" + "、".join(f"{s['name']}({market.MKT_LABEL.get(s.get('mkt', 'A'))} {s['code']})"
+                                                    for s in n["_direct"]) if n["_direct"] else "",
                                 "板块：" + "、".join(b["name"] for b in n["boards"]) if n["boards"] else "",
                             ]))} for n in cands]
                 res = llm.analyze_batch(payload)
@@ -309,7 +337,7 @@ def _loop():
         slot = market.slot_of(t)
         if slot == state["last_slot"]:
             continue
-        active = state["always"] or (market.in_session(t) and market.is_trading_day(t))
+        active = state["always"] or market.in_session(t)
         if active:
             state["last_slot"] = slot
             run_scan("定时")

@@ -14,12 +14,20 @@ const bjNow = () => new Date(Date.now() + 8 * 3600e3); // 用 UTC 方法读取�
 
 if (STATIC) document.body.classList.add("static");
 
+// 代码 → 市场：6 位数字 A股，5 位数字 港股，字母 美股（与 core/market.py mkt_of 一致）
+const mktOf = (code) => (/^\d{6}$/.test(code) ? "A" : /^\d+$/.test(code) ? "HK" : "US");
+const MKT_NAME = { A: "A股", HK: "港股", US: "美股" };
+const mktBadge = (code) => { const m = mktOf(code); return m === "A" ? "" : `<span class="mk ${m}">${m === "HK" ? "港" : "美"}</span>`; };
+
 function stockUrl(code, market) {
+  const m = mktOf(code);
+  if (m === "HK") return `https://quote.eastmoney.com/hk/${code}.html`;
+  if (m === "US") return `https://quote.eastmoney.com/us/${code.replace("_", ".")}.html`;
   const pre = /^(92|8|4)/.test(code) ? "bj" : market === 1 ? "sh" : "sz";
   return `https://quote.eastmoney.com/${pre}${code}.html`;
 }
 
-const state = { hours: 24, majorFilter: "all", feedFilter: "all", search: "", data: null, lastScanId: null,
+const state = { hours: 24, mkt: "all", majorFilter: "all", feedFilter: "all", search: "", data: null, lastScanId: null,
   status: null, openRows: new Set(), seen: new Set(), firstLoad: true, wasScanning: false, live: {} };
 
 function toast(msg) {
@@ -39,25 +47,46 @@ const statusUrl = () => (STATIC ? `data/status.json?t=${Date.now()}` : "api/stat
 const dashUrl = (h) => (STATIC ? `data/dashboard_${h}.json?t=${Date.now()}` : `api/dashboard?hours=${h}`);
 
 /* ---------------- 交易时段（浏览器端计算，静态模式用） ---------------- */
-function phaseOf(d) {
-  const wd = d.getUTCDay(), m = d.getUTCHours() * 60 + d.getUTCMinutes();
-  if (wd === 0 || wd === 6) return "休市";
-  if (m < 555) return "盘前";
-  if (m < 570) return "集合竞价";
-  if (m <= 690) return "交易中";
-  if (m < 780) return "午间休市";
-  if (m <= 900) return "交易中";
+// d 为“北京时间伪装成 UTC”的 Date（见 bjNow），用 getUTC* 读取
+function byMinutes(m, sessions, pre = "盘前") {
+  if (m < sessions[0][0]) return pre;
+  for (let k = 0; k < sessions.length; k++) {
+    const [a, b] = sessions[k];
+    if (m >= a && m <= b) return "交易中";
+    if (k + 1 < sessions.length && m > b && m < sessions[k + 1][0]) return "午间休市";
+  }
   return "已收盘";
 }
+function phaseOf(d) {               // A股
+  const wd = d.getUTCDay(), m = d.getUTCHours() * 60 + d.getUTCMinutes();
+  if (wd === 0 || wd === 6) return "休市";
+  if (m >= 555 && m < 570) return "集合竞价";
+  return byMinutes(m, [[570, 690], [780, 900]], m < 555 ? "盘前" : "集合竞价");
+}
+function phaseHK(d) {
+  const wd = d.getUTCDay(), m = d.getUTCHours() * 60 + d.getUTCMinutes();
+  if (wd === 0 || wd === 6) return "休市";
+  return byMinutes(m, [[570, 720], [780, 960]]);
+}
+function phaseUS() {                 // 用浏览器时区库换算纽约时间（自动处理夏令时）
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short",
+    hour: "numeric", minute: "numeric", hourCycle: "h23" }).formatToParts(new Date()).map((x) => [x.type, x.value]));
+  if (p.weekday === "Sat" || p.weekday === "Sun") return "休市";
+  return byMinutes(Number(p.hour) * 60 + Number(p.minute), [[570, 960]]);
+}
+const phasesNow = () => ({ A: phaseOf(bjNow()), HK: phaseHK(bjNow()), US: phaseUS() });
+const anyTrading = () => Object.values(phasesNow()).some((p) => p === "交易中" || p === "集合竞价");
+
 function nextCloudScan(d) {
-  // 交易日 9:15–11:30、13:00–15:00 每 5 分钟（不含节假日判断）
+  // 云端导出的接下来几天的扫描窗口 [开始, 结束]（北京时间），每 5 分钟一次
+  const wins = (state.status && state.status.windows) || [];
   const t = new Date(d.getTime());
   t.setUTCSeconds(0, 0);
   t.setUTCMinutes(t.getUTCMinutes() + (5 - (t.getUTCMinutes() % 5)));
-  for (let i = 0; i < 4000; i++) {
-    const wd = t.getUTCDay(), m = t.getUTCHours() * 60 + t.getUTCMinutes();
-    if (wd > 0 && wd < 6 && ((m >= 555 && m <= 690) || (m >= 780 && m <= 900))) return t;
-    t.setUTCMinutes(t.getUTCMinutes() + 5);
+  for (const [a, b] of wins) {
+    const A = new Date(a.replace(" ", "T") + "Z"), B = new Date(b.replace(" ", "T") + "Z");
+    if (B < t) continue;
+    return t > A ? t : A;
   }
   return null;
 }
@@ -92,11 +121,13 @@ async function fetchLive(secids) {
   return out;
 }
 
-// 与 core/rules.py advice() 一致的利多建议逻辑
+// 与 core/rules.py advice() 一致的利多建议逻辑（limit 为空 = 港美股无涨跌幅限制）
 function advice(rel, conf, imp, p, limit) {
   p = p ?? 0;
-  if (p >= limit - 0.3) return ["勿追", "已涨停，不追高；关注封板强度与次日溢价，开板放量需警惕"];
-  if (p >= limit * 0.6) return ["勿追", `已大涨 ${p.toFixed(1)}%，消息可能已被定价，等待回踩再评估`];
+  if (limit == null) {
+    if (p >= 8) return ["勿追", `已大涨 ${p.toFixed(1)}%（港美股无涨跌幅限制，波动更大），消息可能已被定价，等待回落再评估`];
+  } else if (p >= limit - 0.3) return ["勿追", "已涨停，不追高；关注封板强度与次日溢价，开板放量需警惕"];
+  else if (p >= limit * 0.6) return ["勿追", `已大涨 ${p.toFixed(1)}%，消息可能已被定价，等待回踩再评估`];
   const score = imp * conf;
   if (rel === "直接" && score >= 45) return ["重点关注", "公司直接受益且事件强度高，可在分时回踩、量能配合时轻仓试错，跌破信号价 5% 止损"];
   if (score >= 30) return ["关注", "受益逻辑成立，观察板块联动与成交量放大后再确认"];
@@ -129,6 +160,14 @@ async function refreshLive() {
 }
 
 /* ---------------- 状态 ---------------- */
+function refreshPhases() {
+  const phases = phasesNow();
+  $("#phase").innerHTML = ["A", "HK", "US"].map((k) => {
+    const p = phases[k];
+    return `<span class="pill${p === "交易中" ? " live" : p === "集合竞价" ? " auction" : ""}">${MKT_NAME[k]} ${p}</span>`;
+  }).join("");
+}
+
 function renderIndices(list) {
   $("#indices").innerHTML = list.map((i) => `
     <div class="idx"><span class="n">${esc(i.name)}</span>
@@ -143,10 +182,12 @@ async function refreshStatus() {
   state.status = s;
   if (STATIC && prevIdx) s.indices = prevIdx; // 保留浏览器拉到的实时指数
   $("#interval").textContent = s.interval_min;
-  const phase = STATIC ? phaseOf(bjNow()) : s.phase;
-  const ph = $("#phase");
-  ph.textContent = phase;
-  ph.className = "pill" + (phase === "交易中" ? " live" : phase === "集合竞价" ? " auction" : "");
+  const phases = STATIC || !s.phases ? phasesNow() : s.phases;
+  const phase = phases.A;
+  $("#phase").innerHTML = ["A", "HK", "US"].map((k) => {
+    const p = phases[k];
+    return `<span class="pill${p === "交易中" ? " live" : p === "集合竞价" ? " auction" : ""}">${MKT_NAME[k]} ${p}</span>`;
+  }).join("");
   renderIndices(s.indices);
   $("#always").checked = s.always;
   $("#cloudTag").innerHTML = STATIC ? '<span class="cloudtag">云端 · GitHub Actions</span>' : "";
@@ -168,7 +209,7 @@ async function refreshStatus() {
     if (STATIC && l.finished_at) {
       const ago = Math.round((bjNow() - new Date(l.finished_at.replace(" ", "T") + "Z")) / 60000);
       when = `${l.finished_at.slice(5, 16)}（${ago < 1 ? "刚刚" : ago < 120 ? ago + " 分钟前" : Math.round(ago / 60) + " 小时前"}）`;
-      if (phase === "交易中" && ago > 30) when += ' <span class="stale">云端定时可能延迟</span>';
+      if (anyTrading() && ago > 30) when += ' <span class="stale">云端定时可能延迟</span>';
     }
     txt.innerHTML = `${STATIC ? "云端" : "上次"}扫描 <b>${when}</b> · 新增 <b>${l.new}</b> 条 · 重大利多 <b>${l.major}</b> · 信号 <b>${l.signals}</b>` +
       (l.error ? ` <span class="up" title="${esc(l.error)}">⚠ ${esc(l.error.slice(0, 40))}</span>` : "");
@@ -212,6 +253,10 @@ async function refreshDashboard() {
   refreshLive();
 }
 
+// 市场筛选：新闻看涉及的市场，个股看代码
+const inMkt = (n) => state.mkt === "all" || (n.mkts || ["A"]).includes(state.mkt);
+const stockInMkt = (code) => state.mkt === "all" || mktOf(code) === state.mkt;
+
 function renderAll() {
   const d = state.data;
   if (!d) return;
@@ -240,7 +285,7 @@ function stockChip(s) {
   const lv = s.live || {};
   const since = s.price_at_signal && lv.price ? (lv.price / s.price_at_signal - 1) * 100 : null;
   return `<a class="stock" href="${stockUrl(s.code, s.market)}" target="_blank" title="${esc(s.action_note || "")}">
-    <div class="top"><span class="nm">${esc(s.name)}</span><span class="cd">${esc(s.code)}</span>
+    <div class="top"><span class="nm">${esc(s.name)}</span>${mktBadge(s.code)}<span class="cd">${esc(s.code)}</span>
       <span class="px ${cls(lv.pct)}">${px(lv.price)} ${pct(lv.pct)}</span></div>
     <div class="row2"><span class="act ${esc(s.action)}">${esc(s.action)}</span>
       <span class="tag">${esc(s.relation || "")}</span>
@@ -251,11 +296,11 @@ function stockChip(s) {
 
 function renderMajor() {
   const d = state.data;
-  let list = d.news.filter((n) => n.is_major);
+  let list = d.news.filter((n) => n.is_major && inMkt(n));
   if (state.majorFilter === "direct") list = list.filter((n) => n.signals.some((s) => s.relation === "直接"));
   if (state.majorFilter === "claude") list = list.filter((n) => n.analyzed_by === "claude");
   if (!list.length) {
-    $("#majorList").innerHTML = `<div class="empty">当前时间窗口内暂无重大利多事件<br>交易时段每 5 分钟自动扫描</div>`;
+    $("#majorList").innerHTML = `<div class="empty">当前时间窗口内${state.mkt === "all" ? "" : MKT_NAME[state.mkt]}暂无重大利多事件<br>交易时段每 5 分钟自动扫描</div>`;
     return;
   }
   $("#majorList").innerHTML = list.map((n) => {
@@ -287,10 +332,15 @@ function renderRank(rows) {
     $("#rankBody").innerHTML = `<tr><td colspan="5" class="empty">暂无利多信号</td></tr>`;
     return;
   }
+  rows = rows.filter((r) => stockInMkt(r.code));
+  if (!rows.length) {
+    $("#rankBody").innerHTML = `<tr><td colspan="5" class="empty">该市场暂无利多信号</td></tr>`;
+    return;
+  }
   $("#rankBody").innerHTML = rows.slice(0, 30).map((r) => {
     const open = state.openRows.has(r.code);
     return `<tr class="row" data-code="${esc(r.code)}">
-      <td><span class="nm">${esc(r.name)}</span>${r.count > 1 ? `<span class="cnt">×${r.count}</span>` : ""}<span class="cd">${esc(r.code)} · ${esc(r.relations.join("/"))}</span></td>
+      <td><span class="nm">${esc(r.name)}</span>${mktBadge(r.code)}${r.count > 1 ? `<span class="cnt">×${r.count}</span>` : ""}<span class="cd">${esc(r.code)} · ${esc(r.relations.join("/"))}</span></td>
       <td class="r num">${px(r.live.price)}</td>
       <td class="r num ${cls(r.live.pct)}">${pct(r.live.pct)}</td>
       <td class="r num ${cls(r.since_pct)}">${pct(r.since_pct)}</td>
@@ -315,13 +365,13 @@ function renderBoards(bs) {
 function renderFeed() {
   const d = state.data;
   const q = state.search.trim();
-  let list = d.news;
+  let list = d.news.filter(inMkt);
   if (state.feedFilter === "major") list = list.filter((n) => n.is_major);
   if (q) list = list.filter((n) => (n.title + n.content + (n.boards || []).map((b) => b.name).join("") +
     n.signals.map((s) => s.name + s.code).join("")).includes(q));
   $("#feed").innerHTML = list.length ? list.map((n) => {
     const tags = [
-      ...n.signals.slice(0, 3).map((s) => `<span class="tag pos">${esc(s.name)}</span>`),
+      ...n.signals.slice(0, 3).map((s) => `<span class="tag pos">${esc(s.name)}${mktBadge(s.code)}</span>`),
       ...(n.boards || []).slice(0, 2).map((b) => `<span class="tag">${esc(b.name)}</span>`),
       n.event_type !== "资讯" ? `<span class="tag">${esc(n.event_type)}</span>` : "",
     ].join("");
@@ -347,6 +397,7 @@ function bindSeg(sel, key, after) {
   });
 }
 bindSeg("#windowSeg", "hours", refreshDashboard);
+bindSeg("#mktSeg", "mkt", renderAll);
 bindSeg("#majorFilter", "majorFilter", () => state.data && renderMajor());
 bindSeg("#feedFilter", "feedFilter", () => state.data && renderFeed());
 $("#search").addEventListener("input", (e) => { state.search = e.target.value; state.data && renderFeed(); });
@@ -379,4 +430,5 @@ refreshStatus();
 refreshDashboard();
 setInterval(refreshStatus, STATIC ? 60000 : 3000);
 setInterval(refreshDashboard, STATIC ? 120000 : 30000);
-if (STATIC) setInterval(() => { if (phaseOf(bjNow()) === "交易中") refreshLive(); }, 30000);
+if (STATIC) setInterval(() => { if (anyTrading()) refreshLive(); }, 30000);
+setInterval(() => { if (state.status) refreshPhases(); }, 30000);

@@ -14,8 +14,17 @@ TZ = ZoneInfo("Asia/Shanghai")
 
 PORT = int(os.environ.get("PORT", "8765"))
 SCAN_INTERVAL_MIN = int(os.environ.get("SCAN_INTERVAL_MIN", "5"))   # 扫描间隔（分钟）
-# 交易时段（含 9:15 集合竞价，捕捉隔夜消息）
+# A股交易时段（含 9:15 集合竞价，捕捉隔夜消息）
 SESSIONS = [((9, 15), (11, 30)), ((13, 0), (15, 0))]
+# 港股（北京时间）与美股（纽约时间，自动处理夏令时）
+HK_SESSIONS = [((9, 30), (12, 0)), ((13, 0), (16, 0))]
+US_TZ = ZoneInfo("America/New_York")
+US_SESSION = ((9, 30), (16, 0))
+# 自动扫描窗口：白天 8:30–12:00、13:00–16:00（覆盖 A股盘前、A股与港股）；夜间为美股时段（开盘前 15 分钟起）
+DAY_WINDOWS = [((8, 30), (12, 0)), ((13, 0), (16, 0))]
+US_PREOPEN_MIN = 15
+# 美股股票池取市值前 N 只（用于识别新闻里的公司名、校验 Claude 给出的代码）
+US_TOP_N = int(os.environ.get("US_TOP_N", "2000"))
 
 # 非交易时段是否也自动扫描（演示/调试用，页面上可切换）
 ALWAYS_SCAN = os.environ.get("ALWAYS_SCAN", "0") == "1"
@@ -41,6 +50,8 @@ NOTIFY_ENABLED = os.environ.get("NOTIFY_ENABLED", "1") == "1"
 NOTIFY_MAX_AGE_MIN = int(os.environ.get("NOTIFY_MAX_AGE_MIN", "60"))
 NOTIFY_MIN_IMPORTANCE = int(os.environ.get("NOTIFY_MIN_IMPORTANCE", "0"))   # 0=所有重大利多都推
 SITE_URL = os.environ.get("SITE_URL", "https://news.miniso.ai")
+# 免打扰时段（北京时间）：期间不推送，结束后把这段时间发现的重大利多汇总推一条
+NOTIFY_QUIET = os.environ.get("NOTIFY_QUIET", "22:00-08:30")
 
 HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "

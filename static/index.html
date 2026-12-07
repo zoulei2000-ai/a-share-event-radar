@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>事件驱动雷达 · A股利多新闻监控</title>
+<title>事件驱动雷达 · A股/港股/美股利多新闻监控</title>
 <link rel="stylesheet" href="static/style.css">
 </head>
 <body>
@@ -12,12 +12,12 @@
     <div class="logo">◉</div>
     <div>
       <h1>事件驱动雷达</h1>
-      <div class="sub">A股突发利多新闻监控 · 交易时段每 <span id="interval">5</span> 分钟扫描<span id="cloudTag"></span></div>
+      <div class="sub">A股 · 港股 · 美股 突发利多新闻监控 · 交易时段每 <span id="interval">5</span> 分钟扫描<span id="cloudTag"></span></div>
     </div>
   </div>
   <div class="indices" id="indices"></div>
   <div class="status">
-    <span class="pill" id="phase">--</span>
+    <span class="phases" id="phase">--</span>
     <span class="clock" id="clock">--:--:--</span>
   </div>
 </header>
@@ -32,6 +32,12 @@
     <span>分析引擎 <b id="engine" class="engine">--</b></span>
   </div>
   <div class="controls">
+    <div class="seg" id="mktSeg">
+      <button data-f="all" class="on">全部市场</button>
+      <button data-f="A">A股</button>
+      <button data-f="HK">港股</button>
+      <button data-f="US">美股</button>
+    </div>
     <div class="seg" id="windowSeg">
       <button data-h="24" class="on">24小时</button>
       <button data-h="72">3天</button>
@@ -87,7 +93,7 @@
 </main>
 
 <footer>
-  数据来源：东方财富 7×24 快讯、新浪财经 7×24、东方财富行情。信号由规则引擎 / Claude 自动生成，仅供研究参考，不构成投资建议。股市有风险，投资需谨慎。
+  数据来源：东方财富 7×24 快讯、新浪财经 7×24、东方财富/新浪行情（港股、美股）。信号由规则引擎 / Claude 自动生成，仅供研究参考，不构成投资建议。股市有风险，投资需谨慎。
 </footer>
 
 <div id="toast" class="toast"></div>

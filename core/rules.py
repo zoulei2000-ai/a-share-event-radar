@@ -86,6 +86,9 @@ POLICY_SOURCES = r"国务院|国常会|政治局|发改委|工信部|证监会|�
 IRRELEVANT = r"美股|美元指数|纳斯达克|道指|标普|欧洲|日经|韩国综合|评级从|目标价从"
 
 
+# 港股、美股无涨跌停：当日涨幅超过此值视为「已大涨，勿追」
+NO_LIMIT_CHASE = 8.0
+
 NEGATION = re.compile(r"(没有|并无|无|不存在|否认|辟谣|暂无|不涉及|尚未|未|不会|不再)[^，。；]{0,16}$")
 
 
@@ -175,14 +178,18 @@ def analyze(title: str, content: str, n_direct: int, n_boards: int, foreign_only
 
 
 def advice(direction: str, relation: str, confidence: float, importance: float,
-           pct: float | None, limit: float) -> tuple[str, str]:
-    """根据事件强度、关联度和当前涨幅给出操作建议。返回 (等级, 说明)。"""
+           pct: float | None, limit: float | None) -> tuple[str, str]:
+    """根据事件强度、关联度和当前涨幅给出操作建议。返回 (等级, 说明)。
+    limit 为 A股涨跌停幅度；港股、美股无涨跌幅限制时传 None。"""
     if direction == "利空":
         return "回避", "利空事件，持仓者注意减仓或设好止损，不宜抄底"
     pct = pct if pct is not None else 0.0
-    if pct >= limit - 0.3:
+    if limit is None:
+        if pct >= NO_LIMIT_CHASE:
+            return "勿追", f"已大涨 {pct:.1f}%（港美股无涨跌幅限制，波动更大），消息可能已被定价，等待回落再评估"
+    elif pct >= limit - 0.3:
         return "勿追", "已涨停，不追高；关注封板强度与次日溢价，开板放量需警惕"
-    if pct >= limit * 0.6:
+    elif pct >= limit * 0.6:
         return "勿追", f"已大涨 {pct:.1f}%，消息可能已被定价，等待回踩再评估"
     score = importance * confidence
     if relation == "直接" and score >= 45:

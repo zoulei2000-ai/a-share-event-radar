@@ -7,11 +7,13 @@
     DATA_DIR=site/state python cloud_scan.py --out site --loop   # 定时：常驻到本时段收盘，每 5 分钟扫描并发布
 
 为什么要 --loop：GitHub 的定时任务高峰期常延迟几十分钟甚至跳过，不能靠它每 5 分钟触发一次。
-改为每个交易时段触发一次（多设几个备用时间点），由本进程自己每 5 分钟扫描、自己推送到 gh-pages。
+改为每个扫描窗口（白天 A股/港股、夜间美股）触发一次（多设几个备用时间点），由本进程自己每 5 分钟扫描、
+自己推送到 gh-pages。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -24,7 +26,7 @@ from urllib.parse import urlparse
 from pathlib import Path
 
 from core import market, notify, scanner
-from core.config import BASE_DIR, SCAN_INTERVAL_MIN, SESSIONS, SITE_URL
+from core.config import BASE_DIR, SCAN_INTERVAL_MIN, SITE_URL
 from core.dashboard import build_dashboard, build_status
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -32,10 +34,8 @@ log = logging.getLogger("cloud")
 
 
 def in_cloud_window(t) -> bool:
-    """GitHub 定时任务常有延迟，窗口比交易时段略宽：交易日 9:10–11:45、12:55–15:20。"""
-    m = t.hour * 60 + t.minute
-    in_time = (9 * 60 + 10 <= m <= 11 * 60 + 45) or (12 * 60 + 55 <= m <= 15 * 60 + 20)
-    return in_time and market.is_trading_day(t)
+    """单次扫描模式：处于扫描窗口（允许 15 分钟延迟）。"""
+    return market.current_window(t, grace_min=15) is not None
 
 
 def set_output(key: str, value: str) -> None:
@@ -50,8 +50,11 @@ def export_site(out: Path) -> None:
     (out / "data").mkdir(exist_ok=True)
     shutil.copytree(BASE_DIR / "static", out / "static", dirs_exist_ok=True)
     html = (BASE_DIR / "static" / "index.html").read_text("utf-8")
+    # 版本号 = 前端文件内容摘要：改版后浏览器不会继续用缓存里的旧 JS/CSS
+    ver = hashlib.md5(b"".join((BASE_DIR / "static" / f).read_bytes() for f in ("app.js", "style.css"))).hexdigest()[:8]
+    html = html.replace('href="static/style.css"', f'href="static/style.css?v={ver}"')
     html = html.replace('<script src="static/app.js">',
-                        '<script>window.STATIC_MODE = true;</script>\n<script src="static/app.js">')
+                        f'<script>window.STATIC_MODE = true;</script>\n<script src="static/app.js?v={ver}">')
     (out / "index.html").write_text(html, "utf-8")
     (out / ".nojekyll").write_text("")
 
@@ -92,50 +95,44 @@ def deploy(out: Path) -> bool:
     return True
 
 
-def current_session(t):
-    """返回当前（或今天稍后）交易时段的 (开始, 结束)；今天已全部收盘返回 None。"""
-    for (sh, sm), (eh, em) in SESSIONS:
-        start = t.replace(hour=sh, minute=sm, second=0, microsecond=0)
-        end = t.replace(hour=eh, minute=em, second=0, microsecond=0)
-        if t <= end + timedelta(minutes=1):
-            return start, end
-    return None
+# GitHub Actions 单个任务最长 6 小时：常驻超过这个时长就退出，由排队的下一个定时启动接着跑
+MAX_LOOP = timedelta(hours=5, minutes=20)
 
 
 def run_loop(out: Path) -> None:
-    """常驻到本交易时段结束：每 5 分钟（对齐整 5 分）扫描 → 导出 → 发布。"""
-    t = market.now()
-    sess = current_session(t)
-    if not sess or not market.is_trading_day(t):
-        log.info("北京时间 %s 今天没有待开始的交易时段，退出", t.strftime("%Y-%m-%d %H:%M"))
-        return
-    start, end = sess
-    if start - t > timedelta(minutes=30):
-        log.info("距离开盘还早（%s），退出，等下一个定时触发", start.strftime("%H:%M"))
-        return
-    if t < start:
+    """常驻到本扫描窗口结束（白天 A股/港股 或 夜间美股）：每 5 分钟（对齐整 5 分）扫描 → 导出 → 发布。"""
+    t0 = market.now()
+    win = market.current_window(t0)
+    if not win:
+        nxt = next((w for w in market.scan_windows(t0) if w[0] > t0), None)
+        if nxt and nxt[0] - t0 <= timedelta(minutes=30):
+            win = nxt
+        else:
+            log.info("北京时间 %s 不在扫描窗口，退出（下一个窗口 %s）", t0.strftime("%Y-%m-%d %H:%M"),
+                     nxt[0].strftime("%m-%d %H:%M") if nxt else "--")
+            return
+    start, end, name = win
+    if t0 < start:
         log.info("等待到 %s 开始扫描", start.strftime("%H:%M"))
-        time.sleep((start - t).total_seconds())
-    log.info("常驻扫描到 %s", end.strftime("%H:%M"))
+        time.sleep((start - t0).total_seconds())
+    deadline = min(end, t0 + MAX_LOOP)
+    log.info("%s窗口：常驻扫描到 %s", name, deadline.strftime("%m-%d %H:%M"))
     last_deploy = None
     while True:
         t = market.now()
-        if not market.is_trading_day(t):
-            log.info("今天休市，退出")
-            break
         res = scanner.run_scan("云端定时")
         log.info("扫描结果：%s", res)
         export_site(out)
         nxt = t.replace(second=0, microsecond=0) + timedelta(minutes=SCAN_INTERVAL_MIN - t.minute % SCAN_INTERVAL_MIN)
-        final = nxt > end
-        # GitHub Pages 每小时构建次数有软限制：有新快讯、距上次发布满 10 分钟或本时段最后一次时才发布
+        final = nxt > deadline
+        # GitHub Pages 每小时构建次数有软限制：有新快讯、距上次发布满 10 分钟或本次常驻最后一次时才发布
         if (res or {}).get("new") or final or last_deploy is None or t - last_deploy >= timedelta(minutes=10):
             if deploy(out):
                 last_deploy = t
         if final:
             break
         time.sleep(max(5.0, (nxt - market.now()).total_seconds()))
-    log.info("本时段扫描结束")
+    log.info("本次常驻扫描结束")
 
 
 def main() -> None:
