@@ -2,12 +2,15 @@ name: 云端扫描
 
 on:
   schedule:
-    # GitHub 定时用 UTC：北京时间 = UTC + 8。周一至周五：
-    - cron: "15-55/5 1 * * 1-5"   # 09:15–09:55
-    - cron: "*/5 2 * * 1-5"       # 10:00–10:55
-    - cron: "0-30/5 3 * * 1-5"    # 11:00–11:30
-    - cron: "*/5 5,6 * * 1-5"     # 13:00–14:55
-    - cron: "0 7 * * 1-5"         # 15:00
+    # GitHub 定时用 UTC：北京时间 = UTC + 8。周一至周五。
+    # GitHub 定时高峰期常延迟甚至跳过，所以不再每 5 分钟触发一次：每个交易时段设几个“启动点”，
+    # 第一个启动的运行常驻到收盘（--loop），每 5 分钟扫描并发布；后面的启动点排队，等前一个结束后发现已收盘就直接退出。
+    - cron: "5,35 1 * * 1-5"   # 09:05、09:35
+    - cron: "5,35 2 * * 1-5"   # 10:05、10:35
+    - cron: "5 3 * * 1-5"      # 11:05
+    - cron: "50 4 * * 1-5"     # 12:50
+    - cron: "20,50 5 * * 1-5"  # 13:20、13:50
+    - cron: "20 6 * * 1-5"     # 14:20
   workflow_dispatch:
     inputs:
       force:
@@ -18,6 +21,10 @@ on:
         description: "扫描后让 Claude 重新分析最近几条重大利多（0=不分析，用于验证 Claude）"
         type: string
         default: "0"
+      loop:
+        description: "常驻到本交易时段收盘，每 5 分钟扫描（定时任务没启动时手动补）"
+        type: boolean
+        default: false
       notify_test:
         description: "只发一条微信测试消息（不扫描），用于确认推送配置"
         type: boolean
@@ -27,13 +34,14 @@ permissions:
   contents: write
 
 concurrency:
-  group: scan
+  # 测试推送不碰数据，单独排队，不用等常驻扫描结束
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.notify_test && 'notify-test' || 'scan' }}
   cancel-in-progress: false
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 180   # 常驻模式最长约 2.5 小时
     env:
       HAS_CC_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
     steps:
@@ -70,7 +78,14 @@ jobs:
           WXPUSHER_SPT: ${{ secrets.WXPUSHER_SPT }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
-        run: python cloud_scan.py --out site ${{ github.event_name == 'workflow_dispatch' && inputs.force && '--force' || '' }} --reanalyze ${{ github.event_name == 'workflow_dispatch' && inputs.reanalyze || '0' }} ${{ github.event_name == 'workflow_dispatch' && inputs.notify_test && '--notify-test' || '' }}
+          # 常驻模式自己推送 gh-pages
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.loop }}" = "true" ]; then
+            python cloud_scan.py --out site --loop
+          else
+            python cloud_scan.py --out site ${{ inputs.force && '--force' || '' }} --reanalyze "${{ inputs.reanalyze || '0' }}" ${{ inputs.notify_test && '--notify-test' || '' }}
+          fi
 
       - name: 发布到 gh-pages
         if: steps.scan.outputs.scanned == 'true'

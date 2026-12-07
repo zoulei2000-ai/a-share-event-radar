@@ -13,7 +13,10 @@ GitHub Actions（交易时段每 5 分钟）
 
 - 网址：https://news.miniso.ai （GitHub Pages 自定义域名；DNS 在 Cloudflare：`news` CNAME → `zoulei2000-ai.github.io`，代理关闭/仅 DNS）
 - 定时：`.github/workflows/scan.yml`，周一至周五北京时间 9:15–11:30、13:00–15:00 每 5 分钟。
-- 手动：仓库 Actions → 「云端扫描」→ Run workflow（默认忽略交易时段）。
+  - GitHub 定时任务高峰期常延迟几十分钟甚至跳过，所以每个交易时段只需启动一次：第一个启动的运行**常驻到收盘**（`cloud_scan.py --loop`），自己每 5 分钟扫描、推送微信、发布网站。
+  - 启动点：上午 9:05、9:35、10:05、10:35、11:05，下午 12:50、13:20、13:50、14:20。任何一个准时触发就行；其余的排队，等前一个结束后发现已收盘就直接退出。
+  - 为避开 GitHub Pages 每小时构建次数的软限制，没有新快讯时最多每 10 分钟发布一次（推送微信不受影响）。
+- 手动：仓库 Actions → 「云端扫描」→ Run workflow。默认只扫描一次；勾选「常驻」可在定时没启动时手动补上。常驻扫描进行中时，手动扫描会排队到它结束（测试推送不受影响）。
 - Claude 分析（可选，二选一，仓库 Settings → Secrets and variables → Actions 里新建）：
   - **用 Pro/Max 订阅额度（推荐）**：在终端运行 `claude setup-token` 生成令牌，存为 `CLAUDE_CODE_OAUTH_TOKEN`。云端会安装 Claude Code，用 Sonnet 分析，且**只分析规则判定为「重大利多」的新闻**（每次最多 6 条），节省额度。额度和你平时使用 Claude 共用。
   - **用 API Key（按量付费）**：存为 `ANTHROPIC_API_KEY`，用 claude-opus-5-5，每次最多分析 12 条。
@@ -21,7 +24,6 @@ GitHub Actions（交易时段每 5 分钟）
 - 微信推送（可选，见下节）：发现新的重大利多后推送到企业微信群和/或个人微信。
 - 数据：数据库和缓存在 gh-pages 分支的 `state/` 下，每次只保留最新一份提交，自动删除 30 天前的数据。
 - 注意：
-  - GitHub 的定时任务高峰期常延迟 5–30 分钟，偶尔跳过；页面会提示“云端定时可能延迟”。
   - 运行环境是海外 IP，东方财富/新浪偶尔可能限流；网页上的价格由你的浏览器直接拉取，不受影响。
   - 公开仓库 60 天没有提交时，GitHub 会自动停用定时任务，到 Actions 页面重新启用即可。
   - 私有仓库使用 GitHub Pages 需要付费账户；公开仓库 Actions 与 Pages 均免费。
