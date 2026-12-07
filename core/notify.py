@@ -17,7 +17,8 @@ import requests
 
 from . import store
 from .config import NOTIFY_ENABLED, NOTIFY_MAX_AGE_MIN, NOTIFY_MIN_IMPORTANCE, NOTIFY_QUIET, SITE_URL
-from .market import MKT_LABEL, mkt_of, now
+from .market import MKT_LABEL, limit_pct, mkt_of, now
+from .rules import certainty
 
 log = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ def _fmt_pct(p, wecom: bool) -> str:
 def _block(n: dict, wecom: bool) -> str:
     a = n.get("analysis") or {}
     sigs = {s["code"]: s for s in store.query(
-        "SELECT code, action, pct_at_signal FROM signals WHERE news_id = ?", (n["id"],))}
+        "SELECT code, name, relation, confidence, action, pct_at_signal FROM signals WHERE news_id = ?", (n["id"],))}
     by = "Claude 分析" if n.get("analyzed_by") == "claude" else "规则引擎"
     lines = [f"### 重大利多 · {n.get('event_type') or '事件'}",
              f"**{n['title']}**",
@@ -63,15 +64,20 @@ def _block(n: dict, wecom: bool) -> str:
         lines.append(summary)
     bene = (a.get("beneficiaries") or [])[:5]
     if bene:
-        lines.append("**受益股**（信号时涨幅 → 建议）")
+        lines.append("**受益股**（信号时涨幅 → 建议 · 上涨确定性 0-100）")
         for b in bene:
             s = sigs.get(b["code"], {})
             pct = _fmt_pct(s.get("pct_at_signal"), wecom)
             act = s.get("action") or ""
             mk = mkt_of(b["code"])
             tag = "" if mk == "A" else MKT_LABEL[mk] + " "
+            cert = ""
+            if s:
+                sc, lv = certainty(s["relation"], s["confidence"], n.get("importance"), n.get("analyzed_by"),
+                                   s["pct_at_signal"], limit_pct(b["code"], b["name"]))
+                cert = f" · 确定性{lv} {sc}"
             lines.append(f"- {b['name']} {tag}{b['code']}（{b.get('relation', '')}）{pct}"
-                         + (f" → **{act}**" if act else ""))
+                         + (f" → **{act}**" if act else "") + cert)
     if a.get("advice"):
         lines.append(f"**建议**：{a['advice']}")
     if a.get("risk"):

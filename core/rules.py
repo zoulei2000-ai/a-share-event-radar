@@ -197,3 +197,31 @@ def advice(direction: str, relation: str, confidence: float, importance: float,
     if score >= 30:
         return "关注", "受益逻辑成立，观察板块联动与成交量放大后再确认"
     return "跟踪", "关联度或事件强度一般，列入观察池跟踪"
+
+
+# ---------------- 上涨确定性 ----------------
+REL_WEIGHT = {"直接": 1.0, "产业链": 0.85, "题材": 0.65}
+
+
+def certainty(relation: str, confidence: float | None, importance: float | None, analyzed_by: str | None,
+              pct: float | None, limit: float | None) -> tuple[int, str]:
+    """受益股「上涨确定性」评分（0-100）与档位（高/中/低）。是相对排序用的打分，不是统计意义上的概率；
+    网页按档位统计历史上涨占比，用来检验这个打分是否靠谱。
+    - 把握度：Claude 给出的 confidence；规则引擎给的是固定值，可信度打 85 折
+    - 关联方式：直接 > 产业链 > 题材
+    - 事件重要度：越重大越确定
+    - 已涨幅度：涨得越多，剩余空间越小（涨停/大涨后大幅下调）
+    """
+    conf = max(0.0, min(1.0, float(confidence if confidence is not None else 0.5)))
+    score = conf * 100 * REL_WEIGHT.get(relation or "", 0.65)
+    score *= 0.6 + 0.4 * max(0.0, min(100.0, float(importance or 0))) / 100
+    if analyzed_by != "claude":
+        score *= 0.85
+    p = pct or 0.0
+    if limit:
+        ratio = p / limit
+        score *= 0.4 if ratio >= 0.97 else 0.6 if ratio >= 0.6 else 0.85 if ratio >= 0.3 else 1.0
+    else:  # 港美股无涨跌幅限制
+        score *= 0.6 if p >= NO_LIMIT_CHASE else 0.85 if p >= NO_LIMIT_CHASE / 2 else 1.0
+    score = int(round(max(0.0, min(100.0, score))))
+    return score, ("高" if score >= 60 else "中" if score >= 40 else "低")

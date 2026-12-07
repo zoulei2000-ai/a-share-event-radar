@@ -68,7 +68,7 @@ h1 { margin: 0; font-size: 18px; letter-spacing: 1px; }
 .primary:disabled { opacity: .5; cursor: wait; }
 
 /* KPI */
-.kpis { display: grid; grid-template-columns: repeat(7, 1fr); gap: 12px; padding: 14px 22px 4px; }
+.kpis { display: grid; grid-template-columns: repeat(8, 1fr); gap: 12px; padding: 14px 22px 4px; }
 .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; }
 .kpi .k { color: var(--muted); font-size: 12px; }
 .kpi .v { font-family: var(--mono); font-size: 22px; margin-top: 2px; }
@@ -200,3 +200,10 @@ footer { color: var(--dim); font-size: 11px; text-align: center; padding: 10px 2
 .status { flex-direction: column; align-items: flex-end; gap: 4px; }
 .indices { flex-wrap: nowrap; }
 @media (max-width: 1100px) { .indices { flex-wrap: wrap; } }
+
+/* 上涨确定性 */
+.cert { display: inline-block; margin-left: 4px; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600;
+  white-space: nowrap; cursor: help; }
+.cert.hi { color: #fff; background: #c9302c; }
+.cert.mid { color: var(--gold); background: rgba(242, 180, 64, .15); }
+.cert.lo { color: var(--muted); background: #232d44; }

@@ -134,6 +134,23 @@ function advice(rel, conf, imp, p, limit) {
   return ["跟踪", "关联度或事件强度一般，列入观察池跟踪"];
 }
 
+// 与 core/rules.py certainty() 一致：上涨确定性评分（相对排序用，不是统计概率）
+const REL_W = { 直接: 1.0, 产业链: 0.85, 题材: 0.65 };
+function certainty(rel, conf, imp, by, p, limit) {
+  conf = Math.max(0, Math.min(1, conf ?? 0.5));
+  let sc = conf * 100 * (REL_W[rel] ?? 0.65);
+  sc *= 0.6 + (0.4 * Math.max(0, Math.min(100, imp || 0))) / 100;
+  if (by !== "claude") sc *= 0.85;
+  p = p || 0;
+  if (limit) { const r = p / limit; sc *= r >= 0.97 ? 0.4 : r >= 0.6 ? 0.6 : r >= 0.3 ? 0.85 : 1; }
+  else sc *= p >= 8 ? 0.6 : p >= 4 ? 0.85 : 1;
+  sc = Math.round(Math.max(0, Math.min(100, sc)));
+  return [sc, sc >= 60 ? "高" : sc >= 40 ? "中" : "低"];
+}
+const CERT_TIP = "上涨确定性：综合 Claude 把握度、关联方式（直接>产业链>题材）、事件重要度、分析来源和当前已涨幅度的打分（0-100），" +
+  "用于相对比较，不是统计概率；顶部「高确定性胜率」统计该档信号后的实际上涨占比";
+const certBadge = (sc, lv) => (sc == null ? "" : `<span class="cert ${lv === "高" ? "hi" : lv === "中" ? "mid" : "lo"}" title="${CERT_TIP}">确定性${lv} ${sc}</span>`);
+
 async function refreshLive() {
   const d = state.data, s = state.status;
   if (!STATIC || !d) return;
@@ -147,8 +164,13 @@ async function refreshLive() {
     r.live = lv;
     r.since_pct = r.first_price ? (lv.price / r.first_price - 1) * 100 : null;
     [r.action, r.note] = advice(r.rel, r.conf, r.avg_imp, lv.pct, r.limit);
+    if (r.cert_args) [r.cert, r.level] = certainty(...r.cert_args, lv.pct, r.limit);
   }
-  d.news.forEach((n) => n.signals.forEach((x) => { if (live[x.secid]) x.live = live[x.secid]; }));
+  d.news.forEach((n) => n.signals.forEach((x) => {
+    if (!live[x.secid]) return;
+    x.live = live[x.secid];
+    [x.cert, x.level] = certainty(x.relation, x.confidence, x.news_imp, x.news_by, x.live.pct, x.limit);
+  }));
   if (s) s.indices.forEach((i) => { if (live[i.secid]) Object.assign(i, live[i.secid]); });
   const perf = d.ranking.map((r) => r.since_pct).filter((v) => v != null);
   if (perf.length) {
@@ -267,6 +289,11 @@ function renderAll() {
   renderFeed();
 }
 
+// 各确定性档位信号后的实际上涨占比（按发出信号时的档位统计）
+const certRate = (cs, lv) => (cs && cs[lv] && cs[lv].n ? cs[lv].up_rate + "%" : "--");
+const certSub = (cs) => (!cs ? "" : ["高", "中", "低"].filter((l) => cs[l] && cs[l].n)
+  .map((l) => `${l} ${cs[l].up_rate}%·${cs[l].n}只次`).join("  ") || "暂无样本");
+
 function renderKpis(k) {
   const items = [
     ["利多快讯", k.news, "条", ""],
@@ -275,6 +302,7 @@ function renderKpis(k) {
     ["受益个股", k.stocks, "只", ""],
     ["信号后平均涨幅", pct(k.avg_since), "现价 vs 首次信号价", cls(k.avg_since)],
     ["信号胜率", k.win_rate == null ? "--" : k.win_rate + "%", "信号后上涨占比", ""],
+    ["高确定性胜率", certRate(k.cert_stats, "高"), certSub(k.cert_stats), ""],
     ["扫描次数", k.scans, STATIC ? "云端" : "", ""],
   ];
   $("#kpis").innerHTML = items.map(([n, v, d, c]) => `
@@ -287,7 +315,7 @@ function stockChip(s) {
   return `<a class="stock" href="${stockUrl(s.code, s.market)}" target="_blank" title="${esc(s.action_note || "")}">
     <div class="top"><span class="nm">${esc(s.name)}</span>${mktBadge(s.code)}<span class="cd">${esc(s.code)}</span>
       <span class="px ${cls(lv.pct)}">${px(lv.price)} ${pct(lv.pct)}</span></div>
-    <div class="row2"><span class="act ${esc(s.action)}">${esc(s.action)}</span>
+    <div class="row2"><span class="act ${esc(s.action)}">${esc(s.action)}</span>${certBadge(s.cert, s.level)}
       <span class="tag">${esc(s.relation || "")}</span>
       ${since != null ? `<span class="${cls(since)}">信号后 ${pct(since)}</span>` : ""}</div>
     ${s.logic ? `<div class="lg">${esc(s.logic)}</div>` : ""}
@@ -329,12 +357,12 @@ function renderMajor() {
 
 function renderRank(rows) {
   if (!rows.length) {
-    $("#rankBody").innerHTML = `<tr><td colspan="5" class="empty">暂无利多信号</td></tr>`;
+    $("#rankBody").innerHTML = `<tr><td colspan="6" class="empty">暂无利多信号</td></tr>`;
     return;
   }
   rows = rows.filter((r) => stockInMkt(r.code));
   if (!rows.length) {
-    $("#rankBody").innerHTML = `<tr><td colspan="5" class="empty">该市场暂无利多信号</td></tr>`;
+    $("#rankBody").innerHTML = `<tr><td colspan="6" class="empty">该市场暂无利多信号</td></tr>`;
     return;
   }
   $("#rankBody").innerHTML = rows.slice(0, 30).map((r) => {
@@ -345,8 +373,9 @@ function renderRank(rows) {
       <td class="r num ${cls(r.live.pct)}">${pct(r.live.pct)}</td>
       <td class="r num ${cls(r.since_pct)}">${pct(r.since_pct)}</td>
       <td><span class="act ${esc(r.action)}" title="${esc(r.note)}">${esc(r.action)}</span></td>
+      <td class="r">${r.cert == null ? "--" : `<span class="cert ${r.level === "高" ? "hi" : r.level === "中" ? "mid" : "lo"}" title="${CERT_TIP}">${r.level} ${r.cert}</span>`}</td>
     </tr>
-    ${open ? `<tr class="detail"><td colspan="5">
+    ${open ? `<tr class="detail"><td colspan="6">
       <div><b>建议：</b>${esc(r.note)}</div>
       <div style="margin-top:4px"><b>逻辑：</b>${r.logics.map(esc).join("；")}</div>
       <ul>${r.news.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>
