@@ -8,7 +8,8 @@ import threading
 import time
 
 from . import llm, market, notify, rules, sources, store
-from .config import ALWAYS_SCAN, LLM_CLI_MAX_ITEMS, LLM_MAX_ITEMS, LLM_MIN_IMPORTANCE, MAJOR_THRESHOLD
+from .config import (ALWAYS_SCAN, LLM_CLI_MAX_ITEMS, LLM_MAX_ITEMS, LLM_MIN_IMPORTANCE, LLM_POLICY_MAX,
+                     MAJOR_THRESHOLD)
 from .market import universe
 
 log = logging.getLogger(__name__)
@@ -27,6 +28,20 @@ def _is_dup(bg: set[str], pool: list[set[str]]) -> bool:
         if other and len(bg & other) / len(bg | other) > 0.55:
             return True
     return False
+
+
+def _policy_candidates(fresh: list[dict]) -> list[dict]:
+    """本次要送 Claude 的中央政策新闻：同一份政策的连发快讯（及近 3 小时已分析过的）只取重要度最高的一条。"""
+    recent = store.query("SELECT title FROM news WHERE policy IS NOT NULL AND analyzed_by = 'claude' "
+                         "AND created_at >= datetime('now', '+8 hours', '-3 hours')")
+    seen = [r["title"] for r in recent]
+    out = []
+    for n in sorted([n for n in fresh if n.get("policy")], key=lambda x: (x["policy"] != "中央", -x["importance"])):
+        if any(rules.same_policy(n["title"], t) for t in seen):
+            continue
+        seen.append(n["title"])
+        out.append(n)
+    return out[:LLM_POLICY_MAX]
 
 
 # ---------------- 关联识别 ----------------
@@ -73,8 +88,11 @@ def _rule_analysis(n: dict, direct: list[dict], boards: list[dict]) -> dict:
         adv = "利空事件，相关持仓注意风险，回避"
     else:
         adv = "中性资讯，暂无明确交易方向"
-    return {"summary": (n["content"] or n["title"])[:90], "beneficiaries": bene,
-            "advice": adv, "risk": "规则引擎基于关键词判断，可能误判消息性质或已被市场预期"}
+    out = {"summary": (n["content"] or n["title"])[:90], "beneficiaries": bene,
+           "advice": adv, "risk": "规则引擎基于关键词判断，可能误判消息性质或已被市场预期"}
+    if n.get("policy"):
+        out["sectors"] = n.get("themes") or []
+    return out
 
 
 LLM_MKT = {"A股": "A", "港股": "HK", "美股": "US"}
@@ -139,18 +157,29 @@ def _write_signals(news: list[dict], now_s: str) -> int:
 
 
 def reanalyze(limit: int = 3) -> dict:
-    """把最近由规则引擎处理的重大利多交给 Claude 重新分析（用于验证 Claude 通道或补分析）。"""
+    """把最近由规则引擎处理的中央政策和重大利多交给 Claude 重新分析（用于验证 Claude 通道或补分析）。"""
     universe.ensure()
-    rows = store.query("SELECT * FROM news WHERE label = '利好' AND is_major = 1 AND analyzed_by = 'rules' "
-                       "ORDER BY time DESC LIMIT ?", (limit,))
+    # 补标最近 3 天新闻的中央政策（旧数据没有这一列）
+    for r in store.query("SELECT id, title, content FROM news WHERE policy IS NULL "
+                         "AND time >= datetime('now', '+8 hours', '-3 days')"):
+        p = rules.policy_info(r["title"], r["content"] or "")
+        if p:
+            store.execute("UPDATE news SET policy = ? WHERE id = ?", (p["level"], r["id"]))
+    pol = store.query("SELECT * FROM news WHERE policy IS NOT NULL AND analyzed_by = 'rules' "
+                      "AND time >= datetime('now', '+8 hours', '-3 days') ORDER BY time DESC")
+    pol = _policy_candidates([dict(n, importance=n["importance"] or 0) for n in pol])[:limit]
+    major = store.query("SELECT * FROM news WHERE label = '利好' AND is_major = 1 AND analyzed_by = 'rules' "
+                        "AND policy IS NULL ORDER BY time DESC LIMIT ?", (max(0, limit - len(pol)),))
+    rows = pol + major
     if not rows or not llm.available():
         return {"sent": len(rows), "analyzed": 0, "backend": llm.backend(), "error": "无可分析新闻或 Claude 未配置"}
     payload = []
     for n in rows:
         names = [f"{b['name']}({market.MKT_LABEL.get(market.mkt_of(b['code']))} {b['code']})"
                  for b in (n.get("analysis") or {}).get("beneficiaries", [])]
+        tag = f"【{'中央政策' if n['policy'] == '中央' else '部委政策'}】" if n.get("policy") else ""
         payload.append({"id": n["id"], "time": n["time"], "title": n["title"], "content": n["content"],
-                        "hints": ("个股：" + "、".join(names)) if names else ""})
+                        "hints": tag + (("个股：" + "、".join(names)) if names else "")})
     res = llm.analyze_batch(payload)
     done = []
     for n in rows:
@@ -167,8 +196,11 @@ def reanalyze(limit: int = 3) -> dict:
     _write_signals(done, market.now().strftime("%Y-%m-%d %H:%M:%S"))
     return {"sent": len(rows), "analyzed": len(done), "backend": llm.backend(),
             "error": llm.status()["last_error"],
-            "results": [{"title": n["title"], "importance": n["importance"], "label": n["label"],
-                         "beneficiaries": [(b["name"], b["relation"], b["logic"]) for b in n["analysis"]["beneficiaries"]],
+            "results": [{"title": n["title"], "policy": n.get("policy"), "importance": n["importance"],
+                         "label": n["label"], "strength": n["analysis"].get("policy_strength"),
+                         "sectors": n["analysis"].get("sectors"),
+                         "beneficiaries": [(b["name"], b["code"], b["relation"], b.get("confidence"), b["logic"])
+                                           for b in n["analysis"]["beneficiaries"]],
                          "advice": n["analysis"].get("advice")} for n in done]}
 
 
@@ -250,16 +282,19 @@ def run_scan(trigger: str = "定时") -> dict | None:
         if llm.available():
             if llm.backend() == "cli":
                 # 订阅额度有限：只分析规则判定为「重大利多」的新闻
-                pool_ = [n for n in fresh if n["is_major"] and n["label"] == "利好"]
+                pool_ = [n for n in fresh if n["is_major"] and n["label"] == "利好" and not n.get("policy")]
                 limit = LLM_CLI_MAX_ITEMS
             else:
-                pool_ = [n for n in fresh if n["importance"] >= LLM_MIN_IMPORTANCE and n["label"] != "利空"]
+                pool_ = [n for n in fresh if n["importance"] >= LLM_MIN_IMPORTANCE and n["label"] != "利空"
+                         and not n.get("policy")]
                 limit = LLM_MAX_ITEMS
-            cands = sorted(pool_, key=lambda x: -x["importance"])[:limit]
+            # 中央政策重点关注：不论规则分数和多空，都交给 Claude 分析受益行业与公司
+            cands = _policy_candidates(fresh) + sorted(pool_, key=lambda x: -x["importance"])[:limit]
             if cands:
                 state["progress"] = f"Claude 分析 {len(cands)} 条"
                 payload = [{"id": n["id"], "time": n["time"], "title": n["title"], "content": n["content"],
                             "hints": "；".join(filter(None, [
+                                f"【{'中央政策' if n['policy'] == '中央' else '部委政策'}】" if n.get("policy") else "",
                                 "个股：" + "、".join(f"{s['name']}({market.MKT_LABEL.get(s.get('mkt', 'A'))} {s['code']})"
                                                     for s in n["_direct"]) if n["_direct"] else "",
                                 "板块：" + "、".join(b["name"] for b in n["boards"]) if n["boards"] else "",

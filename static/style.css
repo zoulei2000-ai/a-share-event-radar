@@ -207,3 +207,11 @@ footer { color: var(--dim); font-size: 11px; text-align: center; padding: 10px 2
 .cert.hi { color: #fff; background: #c9302c; }
 .cert.mid { color: var(--gold); background: rgba(242, 180, 64, .15); }
 .cert.lo { color: var(--muted); background: #232d44; }
+
+/* 中央政策 */
+.ptag { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 4px; font-size: 11px; line-height: 18px;
+  font-weight: 600; color: var(--gold); background: rgba(242, 180, 64, .15); border: 1px solid rgba(242, 180, 64, .35); }
+.ptag.top { color: #fff; background: #c9302c; border-color: #c9302c; }
+.policy { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 6px 0 2px; font-size: 12px; color: var(--muted); }
+.policy .pstr b { color: var(--gold); }
+.policy .psec .tag { margin-left: 4px; }

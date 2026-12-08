@@ -315,7 +315,7 @@ function stockChip(s) {
   return `<a class="stock" href="${stockUrl(s.code, s.market)}" target="_blank" title="${esc(s.action_note || "")}">
     <div class="top"><span class="nm">${esc(s.name)}</span>${mktBadge(s.code)}<span class="cd">${esc(s.code)}</span>
       <span class="px ${cls(lv.pct)}">${px(lv.price)} ${pct(lv.pct)}</span></div>
-    <div class="row2"><span class="act ${esc(s.action)}">${esc(s.action)}</span>${certBadge(s.cert, s.level)}
+    <div class="row2">${s.action ? `<span class="act ${esc(s.action)}">${esc(s.action)}</span>` : ""}${certBadge(s.cert, s.level)}
       <span class="tag">${esc(s.relation || "")}</span>
       ${since != null ? `<span class="${cls(since)}">信号后 ${pct(since)}</span>` : ""}</div>
     ${s.logic ? `<div class="lg">${esc(s.logic)}</div>` : ""}
@@ -324,7 +324,10 @@ function stockChip(s) {
 
 function renderMajor() {
   const d = state.data;
-  let list = d.news.filter((n) => n.is_major && inMkt(n));
+  // 「中央政策」筛选：显示所有经 Claude 分析过的政策新闻（不论是否达到重大）
+  let list = state.majorFilter === "policy"
+    ? d.news.filter((n) => n.policy && (n.is_major || n.analyzed_by === "claude") && inMkt(n))
+    : d.news.filter((n) => n.is_major && inMkt(n));
   if (state.majorFilter === "direct") list = list.filter((n) => n.signals.some((s) => s.relation === "直接"));
   if (state.majorFilter === "claude") list = list.filter((n) => n.analyzed_by === "claude");
   if (!list.length) {
@@ -335,11 +338,22 @@ function renderMajor() {
     const a = n.analysis || {};
     const fresh = !state.firstLoad && !state.seen.has(n.id) ? " fresh" : "";
     const ai = n.analyzed_by === "claude";
+    // 没有个股信号（如未达重大的政策新闻）时，直接展示分析里的受益股（无信号价）
+    const chips = n.signals.length ? n.signals : (a.beneficiaries || []).map((b) => {
+      const limit = mktOf(b.code) === "A" ? (/^(300|301|688|689)/.test(b.code) ? 20 : 10) : null;
+      const [cert, level] = certainty(b.relation, b.confidence, n.importance, n.analyzed_by, null, limit);
+      return { code: b.code, name: b.name, relation: b.relation, logic: b.logic, action: "", live: {}, cert, level };
+    });
+    const pol = n.policy ? `<div class="policy"><span class="ptag ${n.policy === "中央" ? "top" : ""}">${esc(n.policy)}政策</span>
+      ${a.policy_strength && a.policy_strength !== "非政策" ? `<span class="pstr">力度 <b>${esc(a.policy_strength)}</b></span>` : ""}
+      ${(a.sectors || []).length ? `<span class="psec">受益行业 ${(a.sectors || []).slice(0, 5).map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</span>` : ""}
+    </div>` : "";
     const kws = (n.keywords || []).slice(0, 4).map((k) => `<span class="tag">${esc(k)}</span>`).join("");
     return `<article class="card pos${fresh}">
       <div class="meta">
         <span class="num">${esc(n.time.slice(5, 16))}</span>
         <span class="tag pos">利多</span>
+        ${n.policy ? `<span class="ptag ${n.policy === "中央" ? "top" : ""}">${esc(n.policy)}政策</span>` : ""}
         <span class="tag">${esc(n.event_type)}</span>
         <span class="imp" title="重要度 ${n.importance}/100"><span class="bar"><i style="width:${n.importance}%"></i></span><span class="num">${Math.round(n.importance)}</span></span>
         ${ai ? `<span class="tag ai">Claude 分析</span>` : `<span class="tag">规则引擎</span>`}
@@ -348,7 +362,8 @@ function renderMajor() {
       </div>
       <div class="title"><a href="${esc(n.url)}" target="_blank">${esc(n.title)}</a></div>
       <div class="summary">${esc(a.summary || n.content.slice(0, 120))}</div>
-      ${n.signals.length ? `<div class="stocks">${n.signals.map(stockChip).join("")}</div>` : ""}
+      ${pol}
+      ${chips.length ? `<div class="stocks">${chips.map(stockChip).join("")}</div>` : ""}
       ${a.advice ? `<div class="advice"><b>建议</b>${esc(a.advice)}</div>` : ""}
       ${a.risk ? `<div class="risk"><b>风险</b>${esc(a.risk)}</div>` : ""}
     </article>`;
@@ -396,6 +411,7 @@ function renderFeed() {
   const q = state.search.trim();
   let list = d.news.filter(inMkt);
   if (state.feedFilter === "major") list = list.filter((n) => n.is_major);
+  if (state.feedFilter === "policy") list = list.filter((n) => n.policy);
   if (q) list = list.filter((n) => (n.title + n.content + (n.boards || []).map((b) => b.name).join("") +
     n.signals.map((s) => s.name + s.code).join("")).includes(q));
   $("#feed").innerHTML = list.length ? list.map((n) => {
@@ -404,11 +420,12 @@ function renderFeed() {
       ...(n.boards || []).slice(0, 2).map((b) => `<span class="tag">${esc(b.name)}</span>`),
       n.event_type !== "资讯" ? `<span class="tag">${esc(n.event_type)}</span>` : "",
     ].join("");
+    const ptag = n.policy ? `<span class="ptag ${n.policy === "中央" ? "top" : ""}">${esc(n.policy)}</span>` : "";
     return `<div class="fi ${n.is_major ? "major" : ""}" data-id="${esc(n.id)}">
       <span class="tm">${esc(n.time.slice(11, 16))}</span>
       <span class="ld pos"></span>
       <span class="sc ${n.importance >= d.major_threshold ? "hi" : ""}" title="重要度">${Math.round(n.importance)}</span>
-      <div class="tt"><div class="h">${esc(n.title)}</div>
+      <div class="tt"><div class="h">${ptag}${esc(n.title)}</div>
         <div class="x">${esc(n.content)} ${n.url ? `<a class="up" href="${esc(n.url)}" target="_blank">原文 →</a>` : ""}</div></div>
       <div class="tags">${tags}</div>
     </div>`;

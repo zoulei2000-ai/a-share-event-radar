@@ -26,7 +26,7 @@ SYSTEM = """你是一名资深事件驱动策略分析师，覆盖 A股、港股
 对每条快讯判断：
 1. importance：对相关个股股价的潜在冲击力，1-5 分（5=可能引发涨停或单日大涨 10% 以上的重大突发；3=板块级催化；1=几乎无影响）。
 2. sentiment：利好 / 利空 / 中性（站在受影响公司的角度）。
-3. beneficiaries：最可能因此上涨的上市公司（最多 5 家），可以是 A股、港股或美股，必须真实存在：
+3. beneficiaries：最可能因此上涨的上市公司（一般最多 5 家，中央政策最多 8 家），可以是 A股、港股或美股，必须真实存在：
    market 取 A股 / 港股 / 美股；code 格式：A股 6 位数字（如 000925），港股 5 位数字（如 00700），美股交易代码（如 NVDA）。
    优先列新闻主体本身；海外公司的新闻，可同时列出 A股/港股 中直接受益的产业链公司。同一公司多地上市时只列最相关的一个。
    relation 取值：直接（新闻主体本身）、产业链（上下游直接受益）、题材（概念联想）。
@@ -36,6 +36,16 @@ SYSTEM = """你是一名资深事件驱动策略分析师，覆盖 A股、港股
 4. advice：一句话可执行的操作建议（如：竞价观察是否高开、回踩分时均线介入、勿追高、回避等），要考虑消息是否已被市场预期、是否为一次性利好。
 5. risk：一句话主要风险（如消息已被预期、一次性利好、追高风险）。
 本系统只做利多机会：利空或中性新闻只需如实标注 sentiment，beneficiaries 留空即可，advice/risk 简短。
+6. 中央政策（系统识别关联里标注【中央政策】或【部委政策】的快讯）要重点分析：
+   policy_strength：实质性（有资金、补贴、税收、明确量化目标、审批/准入放开、采购或投资安排等可落地措施）/
+   方向性（表态、部署、会议精神、征求意见、原则性要求）/ 非政策（不是政策新闻时填这个）。
+   sectors：受益最直接的行业或细分板块（最多 5 个，按受益程度排序，如“国产算力”“工业母机”）。
+   beneficiaries：政策新闻最多可列 8 家，优先业务纯度高、受益直接的行业龙头，并在 logic 里写清受益路径
+   （如“政策要求……→ 需求/订单/价格/估值如何变化 → 公司哪块业务受益”）；A股为主，港股/美股确有直接受益时再列。
+   importance 要区分力度：党中央/国务院层面的实质性重大利好可给 4-5；部委常规文件、征求意见、表态性部署通常 2-3；
+   与股市关系很弱的（如春运、就业工作部署）给 1-2。advice 里说明政策是否已被市场预期、落地节奏。
+   政策对部分行业不利、但有明确受益方时（如反制关税利好国产替代、整治内卷利好龙头提价），sentiment 站在受益公司角度填利好，并列出受益公司。
+   非政策新闻 sectors 填受益行业（可为空），policy_strength 填“非政策”。
 与 A股、港股、美股个股都无关的内容（如其它海外市场、纯宏观数据无明确受益股）importance 给 1-2。不要编造不存在的股票代码。"""
 
 SCHEMA = {
@@ -67,11 +77,13 @@ SCHEMA = {
                             "additionalProperties": False,
                         },
                     },
+                    "sectors": {"type": "array", "items": {"type": "string"}, "description": "受益行业/板块"},
+                    "policy_strength": {"type": "string", "enum": ["实质性", "方向性", "非政策"]},
                     "advice": {"type": "string"},
                     "risk": {"type": "string"},
                 },
                 "required": ["news_id", "importance", "sentiment", "event_type", "summary",
-                             "beneficiaries", "advice", "risk"],
+                             "beneficiaries", "sectors", "policy_strength", "advice", "risk"],
                 "additionalProperties": False,
             },
         }
@@ -130,6 +142,8 @@ def _index(data: dict) -> dict[str, dict]:
             x.setdefault("summary", "")
             x.setdefault("advice", "")
             x.setdefault("risk", "")
+            x.setdefault("sectors", [])
+            x.setdefault("policy_strength", "非政策")
             out[x["news_id"]] = x
     return out
 

@@ -15,8 +15,6 @@ POSITIVE = [
     (r"获批|批准上市|获得.{0,10}(注册证|批件|认证)|临床.{0,6}(成功|达到主要终点)|FDA", 3, "产品技术"),
     (r"突破|首发|首款|量产|发布|推出|国产替代|自主可控|新品", 2, "产品技术"),
     (r"涨价|提价|上调.{0,6}价格|价格上涨|供不应求|紧缺|缺货", 3, "涨价"),
-    (r"国务院|国常会|中央|政治局|发改委|工信部|证监会|央行|财政部|商务部|国家.{0,6}局", 2, "政策"),
-    (r"印发|出台|发布.{0,8}(方案|意见|规划|通知|政策)|支持|鼓励|加快|推动|补贴|专项债|扶持", 2, "政策"),
     (r"降准|降息|LPR下调|下调.{0,4}(存款准备金|利率)", 5, "宏观"),
     (r"战略合作|合作协议|携手|联合开发", 2, "合作"),
     (r"英伟达|OpenAI|华为|特斯拉|苹果|字节|阿里|腾讯|DeepSeek|小米", 1, "产业催化"),
@@ -80,10 +78,78 @@ THEMES = {
     "航运": r"航运|集运|运价",
 }
 
+# ---------------- 中央政策识别 ----------------
+# 一级：党中央、国务院及中央重要会议
+CENTRAL_TOP = (r"中共中央|党中央|中央政治局|政治局(常委会)?会议|国务院|国常会|国办|中央经济工作会议|中央财经委员会|"
+               r"中央财经委|中央全面深化改革委员会|中央深改委|全国人大常委会|全国人大|全国政协|中央金融工作会议|"
+               r"中央城市工作会议|中央农村工作会议|中央军委|两会|政府工作报告")
+# 二级：国务院各部委、直属机构及多部门联合发文
+MINISTRY = (r"国家发展改革委|国家发改委|发改委|发展改革委|工信部|工业和信息化部|财政部|商务部|科技部|国资委|证监会|"
+            r"金融监管总局|国家金融监督管理总局|中国人民银行|人民银行|央行|国家外汇局|外汇局|国家能源局|国家数据局|"
+            r"国家网信办|网信办|市场监管总局|生态环境部|住建部|住房城乡建设部|住房和城乡建设部|交通运输部|农业农村部|水利部|"
+            r"国家卫健委|卫健委|国家医保局|医保局|教育部|民政部|人社部|人力资源社会保障部|自然资源部|文旅部|文化和旅游部|"
+            r"国家药监局|海关总署|税务总局|国家体育总局|国家标准委|国防科工局|民航局|国家铁路局|国家知识产权局|"
+            r"国家林草局|国家粮食和物资储备局|应急管理部|国家邮政局|国家广电总局|国家新闻出版署|"
+            r"[两二三四五六七八九十]部门|多部门|[两二三四五六七八九十]部委|多部委")
+# 机构名前面紧挨着这些词，说明是地方或海外机构（如“上海市国资委”“欧洲央行”“美国财政部”）
+POLICY_LOCAL = r"(省|市|区|县|州|上海|北京|天津|重庆|深圳|广州|广东|浙江|江苏|山东|四川|湖北|湖南|河南|河北|福建|安徽|证监局)$"
+POLICY_FOREIGN = (r"美国|美联储|美财长|欧洲|欧央行|欧盟|欧元区|日本|日银|英国|英央行|德国|法国|意大利|西班牙|荷兰|瑞士|"
+                  r"瑞典|挪威|波兰|俄罗斯|乌克兰|土耳其|巴西|墨西哥|阿根廷|加拿大|澳大利亚|澳洲|新西兰|韩国|印度|印尼|"
+                  r"越南|泰国|新加坡|马来西亚|菲律宾|沙特|伊朗|以色列|南非|全球|各国|海外")
+# 政策动作：发文、部署、会议精神、具体工具
+POLICY_ACT = (r"印发|发布|出台|部署|审议通过|通过了|会议(指出|强调|要求|提出|决定)|召开|意见|通知|方案|规划|行动计划|"
+              r"指导意见|管理办法|实施细则|若干措施|政策|措施|支持|鼓励|推动|推进|加快|加大|促进|扩大|提振|补贴|减税|"
+              r"降费|贴息|专项债|特别国债|降准|降息|征求意见|试点|标准|决定|公告|关税|出口管制|反制|反倾销|调查")
+# 例行事项、监管个案，不算政策事件
+POLICY_ROUTINE = (r"公开市场|逆回购|MLF|国库现金|净投放|净回笼|中间价|同意.{0,30}(首次公开发行|注册)|IPO|警示函|"
+                  r"行政处罚|处罚决定|立案|罚款|新闻发布会时间|例行吹风会时间|亮相|航展|博览会|展会|论坛|开幕|闭幕|会见|会谈")
+# 支持性政策（规则引擎据此把政策新闻判为利好）与限制性政策
+POLICY_SUPPORT = (r"支持|鼓励|推动|推进|加快|加大|促进|扩大|提振|补贴|减税|降费|贴息|专项债|特别国债|降准|降息|扶持|"
+                  r"培育|发展|建设|升级|放宽|优化|激励|增加|提高.{0,6}(额度|上限|比例)|稳增长|稳就业|稳楼市|稳股市|增量")
+POLICY_RESTRICT = r"整治|整顿|严禁|禁止|严控|严厉打击|收紧|叫停|遏制|限制|处罚|下架"
+
+
+_POLICY_BOILER = re.compile(CENTRAL_TOP + "|" + MINISTRY + r"|有关负责人|负责人|答记者问|记者问|回应|印发|发布|出台|"
+                            r"关于|进一步|有关部门|国家|中国|《|》|：|:|、|，|\s")
+
+
+def same_policy(a: str, b: str) -> bool:
+    """两条快讯是否在说同一份政策：去掉机构名和套话后，有 5 个字以上的共同片段（如“全国社会保障基金”）。"""
+    from difflib import SequenceMatcher
+    x, y = _POLICY_BOILER.sub("", a), _POLICY_BOILER.sub("", b)
+    if not x or not y:
+        return False
+    m = SequenceMatcher(None, x, y, autojunk=False).find_longest_match(0, len(x), 0, len(y))
+    return m.size >= 5
+
+
+def policy_info(title: str, content: str = "") -> dict | None:
+    """识别中央政策新闻。返回 {"level": "中央"/"部委", "issuer": 机构, "support": 是否支持性} 或 None。
+    只看标题（快讯标题即核心），正文只用于补充判断是否支持性。"""
+    if re.search(POLICY_ROUTINE, title):
+        return None
+    found = None
+    for level, pat in (("中央", CENTRAL_TOP), ("部委", MINISTRY)):
+        for m in re.finditer(pat, title):
+            before = title[max(0, m.start() - 6):m.start()]
+            # 地方机构看紧挨着的前缀；海外看机构名之前的整段标题（如“巴西财长：……而央行……”）
+            if re.search(POLICY_LOCAL, before) or (re.search(POLICY_FOREIGN, title[:m.start()])
+                                                    and "中国" not in title[:m.start()]):
+                continue
+            found = (level, m.group(0))
+            break
+        if found:
+            break
+    if not found or not re.search(POLICY_ACT, title + content[:80]):
+        return None
+    text = title + " " + content[:200]
+    support = bool(re.search(POLICY_SUPPORT, text)) and not re.search(POLICY_RESTRICT, title)
+    return {"level": found[0], "issuer": found[1], "support": support}
+
+
 # 澄清公告（常见于连板之后，传闻落空通常利空）
 CLARIFY = r"(没有|并无|不存在|否认|辟谣|暂无|不涉及|未涉及|不属实).{0,24}(计划|事项|业务|合作|传闻|重组|收购|订单)"
-POLICY_SOURCES = r"国务院|国常会|政治局|发改委|工信部|证监会|央行|人民银行|财政部|商务部|国资委"
-IRRELEVANT = r"美股|美元指数|纳斯达克|道指|标普|欧洲|日经|韩国综合|评级从|目标价从"
+IRRELEVANT = r"美股|美元指数|纳斯达克|道指|标普|欧洲|欧央行|美联储|日本央行|日银|英国央行|日经|韩国综合|评级从|目标价从"
 
 
 # 港股、美股无涨跌停：当日涨幅超过此值视为「已大涨，勿追」
@@ -141,8 +207,15 @@ def analyze(title: str, content: str, n_direct: int, n_boards: int, foreign_only
         importance += 15
     if n_boards:
         importance += 8
-    if re.search(POLICY_SOURCES, text):
-        importance += 10
+    policy = policy_info(title, content)
+    if policy:
+        # 中央政策：一级（党中央/国务院/中央会议）+40，部委 +20；支持性政策再加分并计入利好
+        importance += 40 if policy["level"] == "中央" else 20
+        if policy["support"]:
+            importance += 15 if policy["level"] == "中央" else 10
+            pos += 3
+            pos_types["政策"] = pos_types.get("政策", 0) + 6
+            pos_words.insert(0, policy["issuer"])
     amount = parse_amount_yi(title) or parse_amount_yi(content[:200])
     amount_ratio = None
     if amount and mcap_yi:
@@ -174,6 +247,7 @@ def analyze(title: str, content: str, n_direct: int, n_boards: int, foreign_only
         "themes": themes[:4],
         "amount_yi": round(amount, 2) if amount else None,
         "amount_ratio": round(amount_ratio, 4) if amount_ratio else None,
+        "policy": policy["level"] if policy else None,
     }
 
 

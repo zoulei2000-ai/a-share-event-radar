@@ -40,6 +40,8 @@ LLM_EFFORT = os.environ.get("LLM_EFFORT", "medium")
 LLM_CLI_MODEL = os.environ.get("LLM_CLI_MODEL", "sonnet")
 LLM_CLI_TIMEOUT = int(os.environ.get("LLM_CLI_TIMEOUT", "240"))
 LLM_CLI_MAX_ITEMS = int(os.environ.get("LLM_CLI_MAX_ITEMS", "6"))
+# 中央政策：每次扫描最多额外送 Claude 分析几份（不受规则分数限制，同一份政策的连发快讯只送一次）
+LLM_POLICY_MAX = int(os.environ.get("LLM_POLICY_MAX", "4"))
 # 数据保留天数
 KEEP_DAYS = int(os.environ.get("KEEP_DAYS", "30"))
 # 设为 0 可强制只用规则引擎

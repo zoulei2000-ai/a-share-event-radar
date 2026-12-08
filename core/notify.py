@@ -56,13 +56,22 @@ def _block(n: dict, wecom: bool) -> str:
     sigs = {s["code"]: s for s in store.query(
         "SELECT code, name, relation, confidence, action, pct_at_signal FROM signals WHERE news_id = ?", (n["id"],))}
     by = "Claude 分析" if n.get("analyzed_by") == "claude" else "规则引擎"
-    lines = [f"### 重大利多 · {n.get('event_type') or '事件'}",
+    head = f"{n['policy']}政策" if n.get("policy") else "重大利多"
+    lines = [f"### {head} · {n.get('event_type') or '事件'}",
              f"**{n['title']}**",
              f"> {str(n.get('time', ''))[5:16]} {n.get('source', '')} · 重要度 {int(n.get('importance') or 0)} · {by}"]
     summary = (a.get("summary") or "").strip()
     if summary and summary not in n["title"]:
         lines.append(summary)
-    bene = (a.get("beneficiaries") or [])[:5]
+    if n.get("policy"):
+        bits = []
+        if a.get("policy_strength") and a["policy_strength"] != "非政策":
+            bits.append(f"力度：**{a['policy_strength']}**")
+        if a.get("sectors"):
+            bits.append("受益行业：" + "、".join(a["sectors"][:5]))
+        if bits:
+            lines.append(" · ".join(bits))
+    bene = (a.get("beneficiaries") or [])[:8 if n.get("policy") else 5]
     if bene:
         lines.append("**受益股**（信号时涨幅 → 建议 · 上涨确定性 0-100）")
         for b in bene:
@@ -93,6 +102,8 @@ def _footer() -> str:
 
 def _title(news: list[dict], prefix: str = "") -> str:
     t = re.sub(r"\s+", " ", news[0]["title"])
+    if any(n.get("policy") == "中央" for n in news):
+        prefix += "【中央政策】"
     head = f"{prefix}重大利多" + (f"{len(news)}条" if len(news) > 1 else "")
     return f"{head}：{t}"[:60]
 
@@ -245,7 +256,7 @@ def pending() -> list[dict]:
     news_after = (t - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
     return store.query("SELECT * FROM news WHERE is_major = 1 AND label = '利好' AND notified = 0 "
                        "AND importance >= ? AND created_at >= ? AND time >= ? "
-                       "ORDER BY importance DESC, time DESC LIMIT 8",
+                       "ORDER BY (policy = '中央') DESC, importance DESC, time DESC LIMIT 8",
                        (NOTIFY_MIN_IMPORTANCE, found_after.strftime("%Y-%m-%d %H:%M:%S"), news_after))
 
 

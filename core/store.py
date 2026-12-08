@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS news (
     id TEXT PRIMARY KEY, source TEXT, time TEXT, title TEXT, content TEXT, url TEXT,
     secids TEXT, importance REAL, sentiment REAL, label TEXT, event_type TEXT,
     keywords TEXT, themes TEXT, boards TEXT, analysis TEXT, analyzed_by TEXT,
-    is_major INTEGER DEFAULT 0, scan_id INTEGER, created_at TEXT, notified INTEGER DEFAULT 0
+    is_major INTEGER DEFAULT 0, scan_id INTEGER, created_at TEXT, notified INTEGER DEFAULT 0, policy TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_news_time ON news(time);
 CREATE TABLE IF NOT EXISTS signals (
@@ -32,9 +32,12 @@ CREATE TABLE IF NOT EXISTS scans (
     mode TEXT, error TEXT
 );
 """)
-# 旧数据库升级：新增「是否已推送」列
-if "notified" not in {r[1] for r in _conn.execute("PRAGMA table_info(news)")}:
+# 旧数据库升级：新增「是否已推送」「中央政策级别」列
+_cols = {r[1] for r in _conn.execute("PRAGMA table_info(news)")}
+if "notified" not in _cols:
     _conn.execute("ALTER TABLE news ADD COLUMN notified INTEGER DEFAULT 0")
+if "policy" not in _cols:
+    _conn.execute("ALTER TABLE news ADD COLUMN policy TEXT")
 _conn.commit()
 
 JSON_COLS = {"secids", "keywords", "themes", "boards", "analysis"}
@@ -83,7 +86,7 @@ def recent_ids(limit: int = 300) -> set[str]:
 def insert_news(n: dict) -> None:
     cols = ["id", "source", "time", "title", "content", "url", "secids", "importance", "sentiment",
             "label", "event_type", "keywords", "themes", "boards", "analysis", "analyzed_by",
-            "is_major", "scan_id", "created_at"]
+            "is_major", "scan_id", "created_at", "policy"]
     vals = [json.dumps(n.get(c), ensure_ascii=False) if c in JSON_COLS else n.get(c) for c in cols]
     with _lock:
         _conn.execute(f"INSERT OR IGNORE INTO news ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)

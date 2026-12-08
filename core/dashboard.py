@@ -52,7 +52,7 @@ def build_dashboard(hours: int) -> dict:
     universe.ensure()
 
     news = store.query("SELECT id, source, time, title, content, url, secids, importance, label, event_type, keywords, "
-                       "themes, boards, analysis, analyzed_by, is_major FROM news "
+                       "themes, boards, analysis, analyzed_by, is_major, policy FROM news "
                        "WHERE time >= ? AND label = '利好' ORDER BY time DESC LIMIT 400", (since,))
     sigs = store.query("SELECT s.*, n.title AS news_title, n.time AS news_time, n.importance AS news_imp, "
                        "n.analyzed_by AS news_by FROM signals s "
