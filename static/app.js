@@ -375,7 +375,9 @@ function renderRank(rows) {
     $("#rankBody").innerHTML = `<tr><td colspan="6" class="empty">暂无利多信号</td></tr>`;
     return;
   }
-  rows = rows.filter((r) => stockInMkt(r.code));
+  // 按上涨确定性从高到低（确定性随实时涨幅变化，所以在前端再排一次）
+  rows = rows.filter((r) => stockInMkt(r.code))
+    .sort((a, b) => (b.cert ?? -1) - (a.cert ?? -1) || b.score - a.score);
   if (!rows.length) {
     $("#rankBody").innerHTML = `<tr><td colspan="6" class="empty">该市场暂无利多信号</td></tr>`;
     return;

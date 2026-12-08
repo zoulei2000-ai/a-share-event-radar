@@ -130,7 +130,8 @@ def build_dashboard(hours: int) -> dict:
         e["action"], e["note"] = rules.advice("利好", rel, conf, e["avg_imp"], lv["pct"], e["limit"])
         e["news"] = e["news"][-3:][::-1]
         ranking.append(e)
-    ranking.sort(key=lambda x: -x["score"])
+    # 按上涨确定性从高到低排，同分时信号强度高的在前
+    ranking.sort(key=lambda x: (-(x["cert"] if x["cert"] is not None else -1), -x["score"]))
 
     boards = []
     for b in board_count.values():
