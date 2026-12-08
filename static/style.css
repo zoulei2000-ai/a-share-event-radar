@@ -83,7 +83,10 @@ h2::before { content: ""; width: 3px; height: 14px; background: var(--up); borde
 .hint { color: var(--dim); font-size: 11px; }
 .side { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .feed { grid-column: 1 / -1; }
-.major .cards { max-height: 820px; overflow-y: auto; padding-right: 4px; }
+/* 左栏随右栏等高：卡片列表填满剩余高度并在内部滚动，避免中间留白 */
+.major { display: flex; flex-direction: column; }
+.major .cards { flex: 1 1 0; min-height: 640px; overflow-y: auto; padding-right: 4px; }
+.side > .panel:last-child { flex: 1; }
 
 /* 事件卡片 */
 .card { border: 1px solid var(--line); border-left: 3px solid var(--flat); background: var(--panel2);
@@ -135,7 +138,8 @@ h2::before { content: ""; width: 3px; height: 14px; background: var(--up); borde
 .rank .cnt { color: var(--gold); font-size: 10px; margin-left: 4px; }
 .rank tr.detail td { background: #0f1522; color: var(--muted); font-size: 12px; padding: 8px 10px; }
 .rank tr.detail ul { margin: 4px 0 0; padding-left: 16px; }
-.rankwrap { max-height: 520px; overflow-y: auto; }
+.rankwrap { max-height: 680px; overflow-y: auto; }
+.rankwrap .rank thead th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
 
 .warns .w { display: flex; justify-content: space-between; gap: 10px; padding: 7px 0; border-bottom: 1px solid #1a2233; }
 .warns .w .l { min-width: 0; }
@@ -175,6 +179,7 @@ footer { color: var(--dim); font-size: 11px; text-align: center; padding: 10px 2
 
 @media (max-width: 1200px) {
   .grid { grid-template-columns: 1fr; }
+  .major .cards { flex: none; min-height: 0; max-height: 820px; }
   .kpis { grid-template-columns: repeat(4, 1fr); }
   .indices { display: none; }
 }
