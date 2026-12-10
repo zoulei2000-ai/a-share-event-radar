@@ -121,34 +121,40 @@ async function fetchLive(secids) {
   return out;
 }
 
-// 与 core/rules.py advice() 一致的利多建议逻辑（limit 为空 = 港美股无涨跌幅限制）
+// 与 core/rules.py advice() 一致的利多建议逻辑（limit 为空 = 港美股无涨跌幅限制；p 为空 = 还没开盘）
+const CHASE_PCT = 5;
 function advice(rel, conf, imp, p, limit) {
   p = p ?? 0;
-  if (limit == null) {
-    if (p >= 8) return ["勿追", `已大涨 ${p.toFixed(1)}%（港美股无涨跌幅限制，波动更大），消息可能已被定价，等待回落再评估`];
-  } else if (p >= limit - 0.3) return ["勿追", "已涨停，不追高；关注封板强度与次日溢价，开板放量需警惕"];
-  else if (p >= limit * 0.6) return ["勿追", `已大涨 ${p.toFixed(1)}%，消息可能已被定价，等待回踩再评估`];
+  if (limit != null && p >= limit - 0.3) return ["勿追", "已涨停，不追高；关注封板强度与次日溢价，开板放量需警惕"];
+  if (p >= CHASE_PCT) return ["勿追", `已涨 ${p.toFixed(1)}%，消息大概率已被定价（历史上这类信号次日多跑输大盘），等待回踩再评估`];
   const score = imp * conf;
-  if (rel === "直接" && score >= 45) return ["重点关注", "公司直接受益且事件强度高，可在分时回踩、量能配合时轻仓试错，跌破信号价 5% 止损"];
+  if (rel === "直接" && score >= 45) return ["重点关注", "公司直接受益且事件强度高；开盘高开 ≥5% 不追，回踩、量能配合时轻仓试错，跌破买入价 5% 止损"];
   if (score >= 30) return ["关注", "受益逻辑成立，观察板块联动与成交量放大后再确认"];
   return ["跟踪", "关联度或事件强度一般，列入观察池跟踪"];
 }
 
 // 与 core/rules.py certainty() 一致：上涨确定性评分（相对排序用，不是统计概率）
-const REL_W = { 直接: 1.0, 产业链: 0.85, 题材: 0.65 };
-function certainty(rel, conf, imp, by, p, limit) {
+const REL_W = { 产业链: 1.0, 直接: 0.9, 题材: 0.7 };
+const isSpecial = (code, name) => /^\d{6}$/.test(code || "") && (/ST/i.test(name || "") || /^[NC]/i.test((name || "").trim()));
+function certainty(rel, conf, imp, by, p, limit, event, strength, name, code) {
   conf = Math.max(0, Math.min(1, conf ?? 0.5));
-  let sc = conf * 100 * (REL_W[rel] ?? 0.65);
+  let sc = conf * 100 * (REL_W[rel] ?? 0.7);
   sc *= 0.6 + (0.4 * Math.max(0, Math.min(100, imp || 0))) / 100;
   if (by !== "claude") sc *= 0.85;
+  if (event === "重组并购") sc *= 0.75;
+  if (strength === "方向性") sc *= 0.85;
   p = p || 0;
-  if (limit) { const r = p / limit; sc *= r >= 0.97 ? 0.4 : r >= 0.6 ? 0.6 : r >= 0.3 ? 0.85 : 1; }
-  else sc *= p >= 8 ? 0.6 : p >= 4 ? 0.85 : 1;
+  if (limit && p >= limit - 0.3) sc *= 0.3;
+  else if (p >= CHASE_PCT) sc *= 0.5;
+  else if (p >= 3) sc *= 0.75;
+  const special = !!code && isSpecial(code, name);
+  if (special) sc *= 0.5;
+  if (p >= CHASE_PCT || special) sc = Math.min(sc, 39);
   sc = Math.round(Math.max(0, Math.min(100, sc)));
   return [sc, sc >= 60 ? "高" : sc >= 40 ? "中" : "低"];
 }
-const CERT_TIP = "上涨确定性：综合 Claude 把握度、关联方式（直接>产业链>题材）、事件重要度、分析来源和当前已涨幅度的打分（0-100），" +
-  "用于相对比较，不是统计概率；顶部「高确定性胜率」统计该档信号后的实际上涨占比";
+const CERT_TIP = "上涨确定性：综合 Claude 把握度、关联方式（产业链>直接>题材）、事件重要度和类型、买入时已涨幅度的打分（0-100），" +
+  "用于相对比较，不是统计概率；顶部「高确定性跑赢率」统计该档信号次日跑赢大盘的比例";
 const certBadge = (sc, lv) => (sc == null ? "" : `<span class="cert ${lv === "高" ? "hi" : lv === "中" ? "mid" : "lo"}" title="${CERT_TIP}">确定性${lv} ${sc}</span>`);
 
 async function refreshLive() {
@@ -163,19 +169,20 @@ async function refreshLive() {
     if (!lv) continue;
     r.live = lv;
     r.since_pct = r.first_price ? (lv.price / r.first_price - 1) * 100 : null;
-    [r.action, r.note] = advice(r.rel, r.conf, r.avg_imp, lv.pct, r.limit);
-    if (r.cert_args) [r.cert, r.level] = certainty(...r.cert_args, lv.pct, r.limit);
+    const p = r.opened ? lv.pct : null;   // 还没开盘时，行情里的涨幅是上一交易日的
+    [r.action, r.note] = advice(r.rel, r.conf, r.avg_imp, p, r.limit);
+    if (r.cert_args) [r.cert, r.level] = certainty(...r.cert_args, p, r.limit, ...(r.cert_tail || []));
   }
   d.news.forEach((n) => n.signals.forEach((x) => {
     if (!live[x.secid]) return;
     x.live = live[x.secid];
-    [x.cert, x.level] = certainty(x.relation, x.confidence, x.news_imp, x.news_by, x.live.pct, x.limit);
+    [x.cert, x.level] = certainty(x.relation, x.confidence, x.news_imp, x.news_by,
+      x.entry_price != null ? x.live.pct : null, x.limit, x.news_event, x.news_strength, x.name, x.code);
   }));
   if (s) s.indices.forEach((i) => { if (live[i.secid]) Object.assign(i, live[i.secid]); });
   const perf = d.ranking.map((r) => r.since_pct).filter((v) => v != null);
   if (perf.length) {
     d.kpi.avg_since = perf.reduce((a, b) => a + b, 0) / perf.length;
-    d.kpi.win_rate = Math.round((perf.filter((v) => v > 0).length / perf.length) * 100);
   }
   renderAll();
   if (s) renderIndices(s.indices);
@@ -289,10 +296,10 @@ function renderAll() {
   renderFeed();
 }
 
-// 各确定性档位信号后的实际上涨占比（按发出信号时的档位统计）
-const certRate = (cs, lv) => (cs && cs[lv] && cs[lv].n ? cs[lv].up_rate + "%" : "--");
+// 真实口径：按买入价算次日收益并减去同期大盘，统计「次日跑赢大盘」的比例（按买入时的确定性档位分组）
+const certRate = (cs, lv) => (cs && cs[lv] && cs[lv].n ? cs[lv].beat + "%" : "--");
 const certSub = (cs) => (!cs ? "" : ["高", "中", "低"].filter((l) => cs[l] && cs[l].n)
-  .map((l) => `${l} ${cs[l].up_rate}%·${cs[l].n}只次`).join("  ") || "暂无样本");
+  .map((l) => `${l} ${cs[l].beat}%·${cs[l].n}`).join("  ") || "暂无样本");
 
 function renderKpis(k) {
   const items = [
@@ -300,9 +307,10 @@ function renderKpis(k) {
     ["重大利多", k.major, "条", "up"],
     ["个股信号", k.signals, "个", "up"],
     ["受益个股", k.stocks, "只", ""],
-    ["信号后平均涨幅", pct(k.avg_since), "现价 vs 首次信号价", cls(k.avg_since)],
-    ["信号胜率", k.win_rate == null ? "--" : k.win_rate + "%", "信号后上涨占比", ""],
-    ["高确定性胜率", certRate(k.cert_stats, "高"), certSub(k.cert_stats), ""],
+    ["信号后平均涨幅", pct(k.avg_since), "现价 vs 买入价", cls(k.avg_since)],
+    ["次日跑赢大盘", k.acc && k.acc.n ? k.acc.beat + "%" : "--",
+      k.acc && k.acc.n ? `近${k.acc.days}天 ${k.acc.n} 个 · 平均超额 ${pct(k.acc.avg)}` : "按买入价、扣除大盘", ""],
+    ["高确定性跑赢率", certRate(k.cert_stats, "高"), certSub(k.cert_stats), ""],
     ["扫描次数", k.scans, STATIC ? "云端" : "", ""],
   ];
   $("#kpis").innerHTML = items.map(([n, v, d, c]) => `
@@ -311,13 +319,16 @@ function renderKpis(k) {
 
 function stockChip(s) {
   const lv = s.live || {};
-  const since = s.price_at_signal && lv.price ? (lv.price / s.price_at_signal - 1) * 100 : null;
+  // 信号后收益按真实买入价（盘前信号=开盘后价格）；还没开盘时显示「待开盘」
+  const since = s.entry_price && lv.price ? (lv.price / s.entry_price - 1) * 100 : null;
+  const waiting = s.news_id && s.entry_price == null;
   return `<a class="stock" href="${stockUrl(s.code, s.market)}" target="_blank" title="${esc(s.action_note || "")}">
     <div class="top"><span class="nm">${esc(s.name)}</span>${mktBadge(s.code)}<span class="cd">${esc(s.code)}</span>
       <span class="px ${cls(lv.pct)}">${px(lv.price)} ${pct(lv.pct)}</span></div>
     <div class="row2">${s.action ? `<span class="act ${esc(s.action)}">${esc(s.action)}</span>` : ""}${certBadge(s.cert, s.level)}
       <span class="tag">${esc(s.relation || "")}</span>
-      ${since != null ? `<span class="${cls(since)}">信号后 ${pct(since)}</span>` : ""}</div>
+      ${since != null ? `<span class="${cls(since)}" title="现价 vs 买入价">信号后 ${pct(since)}</span>` : ""}
+      ${waiting ? `<span class="tag" title="盘前消息：开盘高开 ≥5% 不追">待开盘</span>` : ""}</div>
     ${s.logic ? `<div class="lg">${esc(s.logic)}</div>` : ""}
   </a>`;
 }
@@ -341,11 +352,13 @@ function renderMajor() {
     // 没有个股信号（如未达重大的政策新闻）时，直接展示分析里的受益股（无信号价）
     const chips = n.signals.length ? n.signals : (a.beneficiaries || []).map((b) => {
       const limit = mktOf(b.code) === "A" ? (/^(300|301|688|689)/.test(b.code) ? 20 : 10) : null;
-      const [cert, level] = certainty(b.relation, b.confidence, n.importance, n.analyzed_by, null, limit);
+      const [cert, level] = certainty(b.relation, b.confidence, n.importance, n.analyzed_by, null, limit,
+        n.event_type, a.policy_strength, b.name, b.code);
       return { code: b.code, name: b.name, relation: b.relation, logic: b.logic, action: "", live: {}, cert, level };
     });
     const pol = n.policy ? `<div class="policy"><span class="ptag ${n.policy === "中央" ? "top" : ""}">${esc(n.policy)}政策</span>
       ${a.policy_strength && a.policy_strength !== "非政策" ? `<span class="pstr">力度 <b>${esc(a.policy_strength)}</b></span>` : ""}
+      ${a.policy_strength === "方向性" ? `<span class="tag" title="复盘：方向性政策多只有 1 天行情，次日常回落">短线 1 日</span>` : ""}
       ${(a.sectors || []).length ? `<span class="psec">受益行业 ${(a.sectors || []).slice(0, 5).map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</span>` : ""}
     </div>` : "";
     const kws = (n.keywords || []).slice(0, 4).map((k) => `<span class="tag">${esc(k)}</span>`).join("");

@@ -7,7 +7,7 @@ import re
 import threading
 import time
 
-from . import llm, market, notify, rules, sources, store
+from . import llm, market, notify, perf, rules, sources, store
 from .config import (ALWAYS_SCAN, LLM_CLI_MAX_ITEMS, LLM_MAX_ITEMS, LLM_MIN_IMPORTANCE, LLM_POLICY_MAX,
                      MAJOR_THRESHOLD)
 from .market import universe
@@ -138,22 +138,58 @@ def _apply_llm(n: dict, a: dict) -> None:
 
 
 def _write_signals(news: list[dict], now_s: str) -> int:
-    """为重大利多新闻的受益股写入信号（记录信号时价格），返回条数。"""
+    """为重大利多新闻的受益股写入信号，返回条数。
+    - 只用 Claude 分析过的新闻（没有配置 Claude 时才用规则引擎），规则引擎的分析只做参考
+    - 不给 ST 股、上市头几天的新股发信号
+    - 所在市场正在交易：信号价即买入价；还没开盘：买入价留空，开盘后第一次扫描补上（见 fill_entries）"""
+    use_rules = not llm.available()
     rows = [(n, b) for n in news if n["is_major"] and n["label"] == "利好"
-            for b in (n.get("analysis") or {}).get("beneficiaries", [])]
+            and (n["analyzed_by"] == "claude" or use_rules)
+            for b in (n.get("analysis") or {}).get("beneficiaries", [])
+            if not rules.is_special(b["code"], b.get("name", ""))]
     q = market.quotes([universe.secid(b["code"]) for _, b in rows if universe.secid(b["code"])])
+    phases = market.market_phases(market.now())
     for n, s in rows:
         qq = q.get(s["code"], {})
         conf = float(s.get("confidence") or 0.5)
         lim = market.limit_pct(s["code"], s["name"])
-        act, note = rules.advice("利好", s.get("relation", "题材"), conf, n["importance"], qq.get("pct"), lim)
+        trading = phases.get(market.mkt_of(s["code"])) == "交易中"
+        pct = qq.get("pct") if trading else None   # 没开盘时的涨幅是上一交易日的，不能用来判断「已涨多少」
+        act, note = rules.advice("利好", s.get("relation", "题材"), conf, n["importance"], pct, lim)
         store.insert_signal({
             "news_id": n["id"], "code": s["code"], "market": universe.stocks.get(s["code"], {}).get("market"),
             "name": s["name"], "direction": "利好", "relation": s.get("relation"), "logic": s.get("logic"),
             "confidence": conf, "score": round(n["importance"] * conf, 1), "action": act, "action_note": note,
             "price_at_signal": qq.get("price"), "pct_at_signal": qq.get("pct"), "created_at": now_s,
+            "pre": int(not trading),
+            **({"entry_price": qq.get("price"), "entry_pct": qq.get("pct"), "entry_at": now_s}
+               if trading and qq.get("price") else {}),
         })
     return len(rows)
+
+
+def fill_entries() -> int:
+    """盘前/休市时发出的信号：所在市场开盘后，用第一次扫描的价格作为买入价（≈开盘价），并按实际高开幅度重新给建议。"""
+    rows = store.query("SELECT s.id, s.code, s.market, s.name, s.relation, s.confidence, n.importance "
+                       "FROM signals s JOIN news n ON n.id = s.news_id WHERE s.entry_price IS NULL "
+                       "AND s.created_at >= datetime('now', '+8 hours', '-4 days')")
+    phases = market.market_phases(market.now())
+    rows = [r for r in rows if phases.get(market.mkt_of(r["code"])) == "交易中"]
+    if not rows:
+        return 0
+    q = market.quotes([universe.secid(r["code"], r["market"]) for r in rows if universe.secid(r["code"], r["market"])])
+    now_s = market.now().strftime("%Y-%m-%d %H:%M:%S")
+    k = 0
+    for r in rows:
+        qq = q.get(r["code"]) or {}
+        if not qq.get("price"):
+            continue
+        act, note = rules.advice("利好", r["relation"] or "题材", r["confidence"] or 0.5, r["importance"] or 0,
+                                 qq.get("pct"), market.limit_pct(r["code"], r["name"]))
+        store.execute("UPDATE signals SET entry_price=?, entry_pct=?, entry_at=?, action=?, action_note=? WHERE id=?",
+                      (qq["price"], qq.get("pct"), now_s, act, note, r["id"]))
+        k += 1
+    return k
 
 
 def reanalyze(limit: int = 3) -> dict:
@@ -315,6 +351,11 @@ def run_scan(trigger: str = "定时") -> dict | None:
 
         now_s = market.now().strftime("%Y-%m-%d %H:%M:%S")
         result["signals"] += _write_signals(fresh, now_s)
+        try:  # 盘前信号开盘后补买入价；收盘后补算当日/次日收益（失败不影响扫描）
+            fill_entries()
+            perf.fill()
+        except Exception as e:  # noqa: BLE001
+            log.warning("信号买入价/效果补算失败：%s", e)
 
         for n in fresh:
             n["scan_id"] = scan_id

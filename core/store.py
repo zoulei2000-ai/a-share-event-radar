@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS signals (
     id INTEGER PRIMARY KEY AUTOINCREMENT, news_id TEXT, code TEXT, market INTEGER, name TEXT,
     direction TEXT, relation TEXT, logic TEXT, confidence REAL, score REAL,
     action TEXT, action_note TEXT, price_at_signal REAL, pct_at_signal REAL, created_at TEXT,
+    entry_price REAL, entry_pct REAL, entry_at TEXT, pre INTEGER, d0 REAL, d1 REAL, x1 REAL,
     UNIQUE(news_id, code)
 );
 CREATE INDEX IF NOT EXISTS idx_sig_time ON signals(created_at);
@@ -38,6 +39,12 @@ if "notified" not in _cols:
     _conn.execute("ALTER TABLE news ADD COLUMN notified INTEGER DEFAULT 0")
 if "policy" not in _cols:
     _conn.execute("ALTER TABLE news ADD COLUMN policy TEXT")
+# 真实口径：买入价（盘前信号取开盘后第一次扫描的价格）、当日/次日收益、次日相对大盘的超额收益
+_scols = {r[1] for r in _conn.execute("PRAGMA table_info(signals)")}
+for _c, _t in (("entry_price", "REAL"), ("entry_pct", "REAL"), ("entry_at", "TEXT"), ("pre", "INTEGER"),
+               ("d0", "REAL"), ("d1", "REAL"), ("x1", "REAL")):
+    if _c not in _scols:
+        _conn.execute(f"ALTER TABLE signals ADD COLUMN {_c} {_t}")
 _conn.commit()
 
 JSON_COLS = {"secids", "keywords", "themes", "boards", "analysis"}
@@ -95,7 +102,8 @@ def insert_news(n: dict) -> None:
 
 def insert_signal(s: dict) -> None:
     cols = ["news_id", "code", "market", "name", "direction", "relation", "logic", "confidence", "score",
-            "action", "action_note", "price_at_signal", "pct_at_signal", "created_at"]
+            "action", "action_note", "price_at_signal", "pct_at_signal", "created_at",
+            "entry_price", "entry_pct", "entry_at", "pre"]
     with _lock:
         _conn.execute(f"INSERT OR IGNORE INTO signals ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                       [s.get(c) for c in cols])

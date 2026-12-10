@@ -54,7 +54,8 @@ def _fmt_pct(p, wecom: bool) -> str:
 def _block(n: dict, wecom: bool) -> str:
     a = n.get("analysis") or {}
     sigs = {s["code"]: s for s in store.query(
-        "SELECT code, name, relation, confidence, action, pct_at_signal FROM signals WHERE news_id = ?", (n["id"],))}
+        "SELECT code, name, relation, confidence, action, pct_at_signal, entry_price, entry_pct "
+        "FROM signals WHERE news_id = ?", (n["id"],))}
     by = "Claude 分析" if n.get("analyzed_by") == "claude" else "规则引擎"
     head = f"{n['policy']}政策" if n.get("policy") else "重大利多"
     lines = [f"### {head} · {n.get('event_type') or '事件'}",
@@ -66,24 +67,29 @@ def _block(n: dict, wecom: bool) -> str:
     if n.get("policy"):
         bits = []
         if a.get("policy_strength") and a["policy_strength"] != "非政策":
-            bits.append(f"力度：**{a['policy_strength']}**")
+            short = "（短线 1 日）" if a["policy_strength"] == "方向性" else ""
+            bits.append(f"力度：**{a['policy_strength']}**{short}")
         if a.get("sectors"):
             bits.append("受益行业：" + "、".join(a["sectors"][:5]))
         if bits:
             lines.append(" · ".join(bits))
     bene = (a.get("beneficiaries") or [])[:8 if n.get("policy") else 5]
     if bene:
-        lines.append("**受益股**（信号时涨幅 → 建议 · 上涨确定性 0-100）")
+        pre = any(x.get("entry_price") is None for x in sigs.values())
+        lines.append("**受益股**（买入时涨幅 → 建议 · 上涨确定性 0-100）"
+                     + ("\n盘前消息：开盘高开 ≥5% 的不追" if pre and sigs else ""))
         for b in bene:
             s = sigs.get(b["code"], {})
-            pct = _fmt_pct(s.get("pct_at_signal"), wecom)
+            p = s.get("entry_pct") if s.get("entry_price") is not None else None
+            pct = _fmt_pct(p, wecom) if p is not None else ("待开盘" if s else "")
             act = s.get("action") or ""
             mk = mkt_of(b["code"])
             tag = "" if mk == "A" else MKT_LABEL[mk] + " "
             cert = ""
             if s:
                 sc, lv = certainty(s["relation"], s["confidence"], n.get("importance"), n.get("analyzed_by"),
-                                   s["pct_at_signal"], limit_pct(b["code"], b["name"]))
+                                   p, limit_pct(b["code"], b["name"]), n.get("event_type"),
+                                   a.get("policy_strength"), b["name"], b["code"])
                 cert = f" · 确定性{lv} {sc}"
             lines.append(f"- {b['name']} {tag}{b['code']}（{b.get('relation', '')}）{pct}"
                          + (f" → **{act}**" if act else "") + cert)

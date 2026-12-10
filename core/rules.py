@@ -153,9 +153,6 @@ CLARIFY = r"(没有|并无|不存在|否认|辟谣|暂无|不涉及|未涉及|�
 IRRELEVANT = r"美股|美元指数|纳斯达克|道指|标普|欧洲|欧央行|美联储|日本央行|日银|英国央行|日经|韩国综合|评级从|目标价从"
 
 
-# 港股、美股无涨跌停：当日涨幅超过此值视为「已大涨，勿追」
-NO_LIMIT_CHASE = 8.0
-
 NEGATION = re.compile(r"(没有|并无|无|不存在|否认|辟谣|暂无|不涉及|尚未|未|不会|不再)[^，。；]{0,16}$")
 
 
@@ -252,51 +249,74 @@ def analyze(title: str, content: str, n_direct: int, n_boards: int, foreign_only
     }
 
 
+CHASE_PCT = 5.0   # 复盘（2026-12-08~10）：买入时已涨 ≥5% 的信号次日平均跑输大盘 4.5%，一律勿追
+
+
 def advice(direction: str, relation: str, confidence: float, importance: float,
            pct: float | None, limit: float | None) -> tuple[str, str]:
     """根据事件强度、关联度和当前涨幅给出操作建议。返回 (等级, 说明)。
-    limit 为 A股涨跌停幅度；港股、美股无涨跌幅限制时传 None。"""
+    limit 为 A股涨跌停幅度；港股、美股无涨跌幅限制时传 None。pct 为空表示还没开盘（盘前信号）。"""
     if direction == "利空":
         return "回避", "利空事件，持仓者注意减仓或设好止损，不宜抄底"
     pct = pct if pct is not None else 0.0
-    if limit is None:
-        if pct >= NO_LIMIT_CHASE:
-            return "勿追", f"已大涨 {pct:.1f}%（港美股无涨跌幅限制，波动更大），消息可能已被定价，等待回落再评估"
-    elif pct >= limit - 0.3:
+    if limit is not None and pct >= limit - 0.3:
         return "勿追", "已涨停，不追高；关注封板强度与次日溢价，开板放量需警惕"
-    elif pct >= limit * 0.6:
-        return "勿追", f"已大涨 {pct:.1f}%，消息可能已被定价，等待回踩再评估"
+    if pct >= CHASE_PCT:
+        return "勿追", f"已涨 {pct:.1f}%，消息大概率已被定价（历史上这类信号次日多跑输大盘），等待回踩再评估"
     score = importance * confidence
     if relation == "直接" and score >= 45:
-        return "重点关注", "公司直接受益且事件强度高，可在分时回踩、量能配合时轻仓试错，跌破信号价 5% 止损"
+        return "重点关注", f"公司直接受益且事件强度高；开盘高开 ≥{CHASE_PCT:.0f}% 不追，回踩、量能配合时轻仓试错，跌破买入价 5% 止损"
     if score >= 30:
         return "关注", "受益逻辑成立，观察板块联动与成交量放大后再确认"
     return "跟踪", "关联度或事件强度一般，列入观察池跟踪"
 
 
+def is_special(code: str, name: str) -> bool:
+    """ST 股、上市头几天的新股（名称以 N/C 开头）：波动大、和消息关系弱，不生成信号。"""
+    if not (code.isdigit() and len(code) == 6):
+        return False
+    n = (name or "").strip().upper()
+    return "ST" in n or n[:1] in ("N", "C")
+
+
 # ---------------- 上涨确定性 ----------------
-REL_WEIGHT = {"直接": 1.0, "产业链": 0.85, "题材": 0.65}
+# 2026-12-10 按复盘调整：产业链受益股次日跑赢大盘最多，直接受益股常常已高开、兑现
+REL_WEIGHT = {"产业链": 1.0, "直接": 0.9, "题材": 0.7}
 
 
 def certainty(relation: str, confidence: float | None, importance: float | None, analyzed_by: str | None,
-              pct: float | None, limit: float | None) -> tuple[int, str]:
+              pct: float | None, limit: float | None, event_type: str | None = None,
+              strength: str | None = None, name: str = "", code: str = "") -> tuple[int, str]:
     """受益股「上涨确定性」评分（0-100）与档位（高/中/低）。是相对排序用的打分，不是统计意义上的概率；
-    网页按档位统计历史上涨占比，用来检验这个打分是否靠谱。
+    网页按档位统计「次日跑赢大盘」的比例，用来检验这个打分是否靠谱。
     - 把握度：Claude 给出的 confidence；规则引擎给的是固定值，可信度打 85 折
-    - 关联方式：直接 > 产业链 > 题材
+    - 关联方式：产业链 > 直接 > 题材
     - 事件重要度：越重大越确定
-    - 已涨幅度：涨得越多，剩余空间越小（涨停/大涨后大幅下调）
+    - 事件类型：重组并购常一字/高开后兑现，打 75 折；方向性政策多只有 1 天行情，打 85 折
+    - 已涨幅度（买入时）：涨得越多，剩余空间越小；已涨 ≥5% 最多给「低」档
+    - ST 股、新股：打 5 折且最多给「低」档
+    pct 为空表示还没开盘：先按 0 估计，开盘后按实际涨幅重算。
     """
     conf = max(0.0, min(1.0, float(confidence if confidence is not None else 0.5)))
-    score = conf * 100 * REL_WEIGHT.get(relation or "", 0.65)
+    score = conf * 100 * REL_WEIGHT.get(relation or "", 0.7)
     score *= 0.6 + 0.4 * max(0.0, min(100.0, float(importance or 0))) / 100
     if analyzed_by != "claude":
         score *= 0.85
+    if event_type == "重组并购":
+        score *= 0.75
+    if strength == "方向性":
+        score *= 0.85
     p = pct or 0.0
-    if limit:
-        ratio = p / limit
-        score *= 0.4 if ratio >= 0.97 else 0.6 if ratio >= 0.6 else 0.85 if ratio >= 0.3 else 1.0
-    else:  # 港美股无涨跌幅限制
-        score *= 0.6 if p >= NO_LIMIT_CHASE else 0.85 if p >= NO_LIMIT_CHASE / 2 else 1.0
+    if limit and p >= limit - 0.3:
+        score *= 0.3
+    elif p >= CHASE_PCT:
+        score *= 0.5
+    elif p >= 3:
+        score *= 0.75
+    special = bool(code) and is_special(code, name)
+    if special:
+        score *= 0.5
+    if p >= CHASE_PCT or special:
+        score = min(score, 39)
     score = int(round(max(0.0, min(100.0, score))))
     return score, ("高" if score >= 60 else "中" if score >= 40 else "低")

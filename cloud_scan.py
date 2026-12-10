@@ -25,7 +25,7 @@ from datetime import timedelta
 from urllib.parse import urlparse
 from pathlib import Path
 
-from core import market, notify, scanner
+from core import market, notify, perf, scanner
 from core.config import BASE_DIR, SCAN_INTERVAL_MIN, SITE_URL
 from core.dashboard import build_dashboard, build_status
 
@@ -152,6 +152,12 @@ def main() -> None:
         if not all(r["ok"] for r in results):
             sys.exit(1)
         return
+
+    try:  # 旧信号补买入价，并补算当日/次日收益（真实口径统计用）
+        log.info("信号补买入价 %d 条", perf.backfill_entries())
+        perf.fill(force=True)
+    except Exception as e:  # noqa: BLE001
+        log.warning("信号效果补算失败：%s", e)
 
     if args.loop:
         run_loop(Path(args.out))
